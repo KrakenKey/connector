@@ -1,8 +1,13 @@
-// Package identity holds the connector's enrolled identity: an Ed25519 key
-// pair whose public half KrakenKey stores at enrollment, and the connector
-// id it was given. The connector proves it holds the private key to get
+// Package identity holds the connector's enrolled identity: a key pair
+// whose public half KrakenKey stores at enrollment, and the connector id it
+// was given. The connector proves it holds the private key to get
 // short-lived API keys, so no long-lived API key has to live on the
 // machine.
+//
+// The key is ECDSA P-384 (Algorithm ECDSAP384). Connectors enrolled before
+// P-384 support have an Ed25519 key; they move to P-384 by rotating it
+// once KrakenKey offers it (see TokenSource). The algorithm is the type of
+// the key in identity.key, so the key file alone says which one it is.
 //
 // Files, under <data_dir>/identity (mode 0700):
 //
@@ -14,8 +19,12 @@
 package identity
 
 import (
+	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha512"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -26,6 +35,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,11 +52,60 @@ const (
 	newKeyFile = "identity.key.new"
 )
 
-// Signed message prefixes.
+// Signed message prefixes. Ed25519 keys sign the V1 messages, unchanged
+// since the first release. Every other algorithm signs V2 messages, which
+// name the algorithm, so a signature can't be carried over to another
+// algorithm.
 const (
 	TokenMessageV1  = "KRAKENKEY-CONNECTOR-TOKEN-V1"
 	RotateMessageV1 = "KRAKENKEY-CONNECTOR-ROTATE-V1"
+	TokenMessageV2  = "KRAKENKEY-CONNECTOR-TOKEN-V2"
+	RotateMessageV2 = "KRAKENKEY-CONNECTOR-ROTATE-V2"
 )
+
+// Algorithm is an identity key algorithm, as the API names it.
+type Algorithm string
+
+// Identity key algorithms.
+const (
+	// ECDSAP384 is ECDSA on P-384 with SHA-384. The public key is sent as
+	// standard base64 of its SubjectPublicKeyInfo DER; signatures are
+	// ASN.1 DER.
+	ECDSAP384 Algorithm = "ecdsa-p384"
+	// Ed25519 is the algorithm of connectors enrolled before P-384
+	// support. The public key is sent as standard base64 of its 32 bytes;
+	// signatures are 64 bytes.
+	Ed25519 Algorithm = "ed25519"
+)
+
+// PreferredAlgorithms lists the algorithms this connector can use, best
+// first. A new one (ML-DSA, for example) goes in front.
+var PreferredAlgorithms = []Algorithm{ECDSAP384, Ed25519}
+
+// DefaultAlgorithm is the algorithm new identities use.
+const DefaultAlgorithm = ECDSAP384
+
+// Name returns the algorithm's usual name, for messages.
+func (a Algorithm) Name() string {
+	switch a {
+	case ECDSAP384:
+		return "ECDSA P-384"
+	case Ed25519:
+		return "Ed25519"
+	}
+	return string(a)
+}
+
+// PickAlgorithm returns the first of PreferredAlgorithms that accepted
+// lists, or false if there is none.
+func PickAlgorithm(accepted []string) (Algorithm, bool) {
+	for _, a := range PreferredAlgorithms {
+		if slices.Contains(accepted, string(a)) {
+			return a, true
+		}
+	}
+	return "", false
+}
 
 // ErrAlreadyEnrolled means an identity exists and enroll was not forced.
 var ErrAlreadyEnrolled = errors.New("this connector is already enrolled")
@@ -64,10 +123,11 @@ type Meta struct {
 // can be logged or printed safely.
 type Identity struct {
 	Meta
-	key ed25519.PrivateKey
+	// key is an ed25519.PrivateKey or a P-384 *ecdsa.PrivateKey.
+	key crypto.Signer
 	// next is the key of a rotation that may or may not have reached
 	// KrakenKey, or nil.
-	next ed25519.PrivateKey
+	next crypto.Signer
 }
 
 func (i *Identity) String() string { return "connector " + i.ConnectorID }
@@ -79,14 +139,54 @@ func (i *Identity) GoString() string { return i.String() }
 func (i *Identity) LogValue() slog.Value { return slog.StringValue(i.String()) }
 
 // PublicKey returns the current public key in the API's encoding.
-func (i *Identity) PublicKey() string { return EncodePublicKey(i.key.Public().(ed25519.PublicKey)) }
+func (i *Identity) PublicKey() string {
+	pub, _ := EncodePublicKey(i.key)
+	return pub
+}
+
+// Algorithm returns the algorithm of the current key.
+func (i *Identity) Algorithm() Algorithm {
+	alg, _ := algorithmOf(i.key)
+	return alg
+}
 
 // RotationPending reports whether an earlier rotation did not finish.
 func (i *Identity) RotationPending() bool { return i.next != nil }
 
-// EncodePublicKey encodes an Ed25519 public key as standard, padded base64
-// of the raw 32 bytes.
-func EncodePublicKey(pub ed25519.PublicKey) string { return base64.StdEncoding.EncodeToString(pub) }
+// algorithmOf returns the algorithm of a key this package can use.
+func algorithmOf(key crypto.Signer) (Algorithm, error) {
+	switch k := key.(type) {
+	case ed25519.PrivateKey:
+		if len(k) == ed25519.PrivateKeySize {
+			return Ed25519, nil
+		}
+	case *ecdsa.PrivateKey:
+		if k != nil && k.Curve == elliptic.P384() {
+			return ECDSAP384, nil
+		}
+	}
+	return "", fmt.Errorf("identity: unsupported key type %T", key)
+}
+
+// EncodePublicKey encodes the public half of key as the API expects it:
+// Ed25519 as standard, padded base64 of the raw 32 bytes, ECDSA P-384 as
+// standard base64 of the SubjectPublicKeyInfo DER (uncompressed point).
+func EncodePublicKey(key crypto.Signer) (string, error) {
+	alg, err := algorithmOf(key)
+	if err != nil {
+		return "", err
+	}
+	switch alg {
+	case Ed25519:
+		return base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey)), nil
+	default:
+		der, err := x509.MarshalPKIXPublicKey(key.Public())
+		if err != nil {
+			return "", fmt.Errorf("identity: encode public key: %w", err)
+		}
+		return base64.StdEncoding.EncodeToString(der), nil
+	}
+}
 
 // Timestamp formats t as RFC 3339 UTC with second precision.
 func Timestamp(t time.Time) string {
@@ -106,19 +206,66 @@ func NewNonce() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-// TokenMessage is the message signed for POST /connectors/token.
+// TokenMessage is the V1 message an Ed25519 key signs for POST
+// /connectors/token.
 func TokenMessage(connectorID, timestamp, nonce string) []byte {
 	return []byte(strings.Join([]string{TokenMessageV1, connectorID, timestamp, nonce}, "\n"))
 }
 
-// RotateMessage is the message signed for POST /connectors/rotate.
+// TokenMessageFor is the message a key of alg signs for POST
+// /connectors/token: V1 for Ed25519, otherwise V2 with the algorithm on
+// the second line.
+func TokenMessageFor(alg Algorithm, connectorID, timestamp, nonce string) []byte {
+	if alg == Ed25519 {
+		return TokenMessage(connectorID, timestamp, nonce)
+	}
+	return []byte(strings.Join([]string{TokenMessageV2, string(alg), connectorID, timestamp, nonce}, "\n"))
+}
+
+// RotateMessage is the V1 message an Ed25519 key signs for POST
+// /connectors/rotate to another Ed25519 key.
 func RotateMessage(connectorID, newPublicKey, timestamp, nonce string) []byte {
 	return []byte(strings.Join([]string{RotateMessageV1, connectorID, newPublicKey, timestamp, nonce}, "\n"))
 }
 
-// sign returns standard base64 of the Ed25519 signature of msg.
-func sign(key ed25519.PrivateKey, msg []byte) string {
-	return base64.StdEncoding.EncodeToString(ed25519.Sign(key, msg))
+// RotateUsesV2 reports whether a rotation from current to next signs the
+// V2 message with both keys. Only Ed25519 to Ed25519 keeps V1, signed by
+// the current key alone.
+func RotateUsesV2(current, next Algorithm) bool {
+	return current != Ed25519 || next != Ed25519
+}
+
+// RotateMessageFor is the message signed for POST /connectors/rotate: V1
+// for Ed25519 to Ed25519, otherwise V2 naming both algorithms.
+func RotateMessageFor(current, next Algorithm, connectorID, newPublicKey, timestamp, nonce string) []byte {
+	if !RotateUsesV2(current, next) {
+		return RotateMessage(connectorID, newPublicKey, timestamp, nonce)
+	}
+	return []byte(strings.Join([]string{RotateMessageV2, string(current), string(next),
+		connectorID, newPublicKey, timestamp, nonce}, "\n"))
+}
+
+// sign returns standard base64 of the signature of msg: Ed25519, or ECDSA
+// with SHA-384 in ASN.1 DER.
+func sign(key crypto.Signer, msg []byte) (string, error) {
+	var sig []byte
+	var err error
+	switch k := key.(type) {
+	case ed25519.PrivateKey:
+		sig = ed25519.Sign(k, msg)
+	case *ecdsa.PrivateKey:
+		if k.Curve != elliptic.P384() {
+			return "", errors.New("identity: only P-384 ECDSA keys are supported")
+		}
+		digest := sha512.Sum384(msg)
+		sig, err = ecdsa.SignASN1(rand.Reader, k, digest[:])
+	default:
+		err = fmt.Errorf("identity: unsupported key type %T", key)
+	}
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(sig), nil
 }
 
 // Store reads and writes the identity files.
@@ -206,7 +353,8 @@ func (s *Store) readPrivate(name string) ([]byte, error) {
 	return data, nil
 }
 
-func (s *Store) readKey(name string) (ed25519.PrivateKey, error) {
+// readKey reads a PKCS#8 PEM key: Ed25519 or ECDSA P-384.
+func (s *Store) readKey(name string) (crypto.Signer, error) {
 	data, err := s.readPrivate(name)
 	if err != nil {
 		return nil, err
@@ -219,14 +367,17 @@ func (s *Store) readKey(name string) (ed25519.PrivateKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("identity: %s: parse key failed", s.path(name))
 	}
-	key, ok := k.(ed25519.PrivateKey)
+	key, ok := k.(crypto.Signer)
 	if !ok {
-		return nil, fmt.Errorf("identity: %s is not an Ed25519 key", s.path(name))
+		return nil, fmt.Errorf("identity: %s is not an Ed25519 or ECDSA P-384 key", s.path(name))
+	}
+	if _, err := algorithmOf(key); err != nil {
+		return nil, fmt.Errorf("identity: %s is not an Ed25519 or ECDSA P-384 key", s.path(name))
 	}
 	return key, nil
 }
 
-func (s *Store) writeKey(name string, key ed25519.PrivateKey) error {
+func (s *Store) writeKey(name string, key crypto.Signer) error {
 	der, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
 		return err
@@ -249,10 +400,16 @@ func (s *Store) writeMeta(m Meta) error {
 	return nil
 }
 
-// generateKey creates a new Ed25519 key.
-func generateKey() (ed25519.PrivateKey, error) {
-	_, key, err := ed25519.GenerateKey(rand.Reader)
-	return key, err
+// generateKey creates a new key of alg.
+func generateKey(alg Algorithm) (crypto.Signer, error) {
+	switch alg {
+	case Ed25519:
+		_, key, err := ed25519.GenerateKey(rand.Reader)
+		return key, err
+	case ECDSAP384:
+		return ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	}
+	return nil, fmt.Errorf("identity: unsupported key algorithm %q", alg)
 }
 
 // removeIfExists removes a file in the identity directory and syncs it.

@@ -376,7 +376,9 @@ func apiClient(log *slog.Logger, cfg *config.Config, store *identity.Store, iden
 
 // identityClient returns a client whose bearer tokens are short-lived keys
 // from a token source for ident. The same client makes the (unauthenticated)
-// token exchanges.
+// token exchanges. Unless readOnly, the token source may also rotate the
+// identity to a better key algorithm (the caller holds the data directory
+// lock).
 func identityClient(log *slog.Logger, cfg *config.Config, store *identity.Store, ident *identity.Identity,
 	readOnly bool,
 ) (*api.Client, *identity.TokenSource) {
@@ -386,6 +388,9 @@ func identityClient(log *slog.Logger, cfg *config.Config, store *identity.Store,
 	}), userAgent())
 	tokens = identity.NewTokenSource(client, store, ident, log)
 	tokens.ReadOnly = readOnly
+	if !readOnly {
+		tokens.Rotator = client
+	}
 	return client, tokens
 }
 
@@ -462,10 +467,15 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) int {
 		log.Error("enrollment failed", "error", err)
 		return exitFailed
 	}
+	if res.FellBack {
+		log.Warn("this KrakenKey does not support ECDSA P-384 connector keys yet; enrolled with an Ed25519 key " +
+			"(the connector moves to P-384 by itself once KrakenKey supports it)")
+	}
 	for _, b := range res.Backups {
 		fmt.Fprintf(stdout, "Kept the previous identity file as %s\n", b)
 	}
-	fmt.Fprintf(stdout, "Enrolled as connector %q (id %s).\n", res.Identity.Name, res.Identity.ConnectorID)
+	fmt.Fprintf(stdout, "Enrolled as connector %q (id %s, key %s).\n", res.Identity.Name, res.Identity.ConnectorID,
+		res.Identity.Algorithm().Name())
 	return exitOK
 }
 
@@ -519,16 +529,24 @@ func cmdRotateIdentity(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	client := api.NewClient(cfg.KrakenKey.APIURL, "", userAgent())
-	// A token exchange first: it checks that the current key works and
-	// settles a rotation an earlier run left unfinished.
-	if _, err := identity.NewTokenSource(client, store, ident, log).APIKey(ctx); err != nil {
+	// A token exchange first: it checks that the current key works, settles
+	// a rotation an earlier run left unfinished, and says which algorithms
+	// KrakenKey accepts. A KrakenKey that no longer accepts the current
+	// algorithm still lets the connector rotate away from it.
+	tokens := identity.NewTokenSource(client, store, ident, log)
+	if _, err := tokens.APIKey(ctx); err != nil && !api.IsKeyAlgorithmNotAllowed(err) {
 		return exitCode(log, err)
 	}
-	if err := store.Rotate(ctx, client, ident, time.Now()); err != nil {
+	alg, supported := tokens.RotationAlgorithm()
+	if !supported && alg == identity.Ed25519 {
+		log.Warn("this KrakenKey does not support ECDSA P-384 connector keys yet; rotating to a new " + alg.Name() + " key")
+	}
+	from := ident.Algorithm()
+	if err := store.Rotate(ctx, client, ident, alg, time.Now()); err != nil {
 		return exitCode(log, fmt.Errorf("rotate identity: %w", err))
 	}
-	log.Info("identity key rotated", "connector_id", ident.ConnectorID)
-	fmt.Fprintf(stdout, "Rotated the identity key of connector %q (id %s).\n", ident.Name, ident.ConnectorID)
+	log.Info("identity key rotated", "connector_id", ident.ConnectorID, "from", from.Name(), "to", alg.Name())
+	fmt.Fprintf(stdout, "Rotated the identity key of connector %q (id %s) to a new %s key.\n", ident.Name, ident.ConnectorID, alg.Name())
 	return exitOK
 }
 
@@ -579,7 +597,7 @@ func cmdValidate(args []string, stdout, stderr io.Writer) int {
 	case ident == nil:
 		fmt.Fprintln(stdout, "Identity:   not enrolled; the API key is used")
 	default:
-		fmt.Fprintf(stdout, "Identity:   enrolled as connector %q (id %s)\n", ident.Name, ident.ConnectorID)
+		fmt.Fprintf(stdout, "Identity:   enrolled as connector %q (id %s, key %s)\n", ident.Name, ident.ConnectorID, ident.Algorithm().Name())
 		if ident.APIURL != "" && ident.APIURL != cfg.KrakenKey.APIURL {
 			fmt.Fprintf(stdout, "WARNING: the connector was enrolled with %s, but the config uses %s\n", ident.APIURL, cfg.KrakenKey.APIURL)
 		}

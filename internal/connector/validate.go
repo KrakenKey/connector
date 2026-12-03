@@ -84,7 +84,7 @@ func Validate(ctx context.Context, cfg *config.Config, r Resolver, client CertGe
 		fmt.Fprintf(w, "\nCertificate %d [%s]\n", cert.ID, strings.Join(cert.Names, ", "))
 		job, rep := BuildJob(ctx, cert, r)
 
-		fmt.Fprintf(w, "  key store %s (%s)", rep.KeyStore, cert.KeyStore.KeyType)
+		fmt.Fprintf(w, "  key store %s (%s)", rep.KeyStore, job.Cert.KeyStore.KeyType)
 		if c := rep.KeyStoreCaps; c != nil {
 			fmt.Fprintf(w, ": provides %s, exportable %t", joinFormats(c.Provides), c.Exportable)
 		}

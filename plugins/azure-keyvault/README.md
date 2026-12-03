@@ -605,7 +605,11 @@ messages do not include them.
   install, so it cannot tell two connectors managing the same KrakenKey
   certificate apart.
 - Changing `exportable` or `key_type` takes effect with the next key the
-  connector creates.
+  connector creates. The connector's default `key_type` is `ecdsa-p384`
+  (it was `ecdsa-p256`), so a certificate without `key_type` gets a P-384 key
+  at its next renewal; with `reuse_key: true` it keeps `ecdsa-p256`. Services
+  that read the certificate from the vault must accept the key type; set
+  `key_type` if one of them needs another.
 - Key Vault's own expiry emails still follow the certificate's contacts and
   lifetime actions. Renewal is done by the connector, not by Key Vault.
 

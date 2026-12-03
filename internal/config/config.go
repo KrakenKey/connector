@@ -29,13 +29,18 @@ const (
 	DefaultCheckInterval = 6 * time.Hour
 	DefaultDataDir       = "/var/lib/krakenkey-connector"
 	DefaultPluginDir     = "/usr/lib/krakenkey-connector/plugins"
-	DefaultKeyType       = plugin.KeyTypeECDSAP256
+	DefaultKeyType       = plugin.KeyTypeECDSAP384
 	DefaultVerifyPort    = 443
 	DefaultVerifyWindow  = 10 * time.Minute
 	DefaultThenTimeout   = 2 * time.Minute
 	DefaultCallTimeout   = 5 * time.Minute
 	MinCheckInterval     = time.Minute
 )
+
+// PreviousDefaultKeyType was the default key type before ecdsa-p384. It
+// stays the default where switching could break a deployment (see
+// defaultKeyType).
+const PreviousDefaultKeyType = plugin.KeyTypeECDSAP256
 
 // Built-in plugin names. External plugins cannot use them.
 const (
@@ -96,6 +101,9 @@ type Certificate struct {
 	Names    []string `yaml:"names"`
 	KeyStore KeyStore `yaml:"key_store"`
 	Targets  []Target `yaml:"targets"`
+	// KeyTypeDefaulted is set when the config sets no key_store.key_type
+	// and the default applies. It is never read from the config file.
+	KeyTypeDefaulted bool `yaml:"-"`
 }
 
 // KeyStore selects the key store for a certificate. Fields other than
@@ -260,7 +268,8 @@ func (c *Config) applyDefaults() {
 			cert.KeyStore.Plugin = BuiltinLocal
 		}
 		if cert.KeyStore.KeyType == "" {
-			cert.KeyStore.KeyType = DefaultKeyType
+			cert.KeyStore.KeyType = defaultKeyType(cert)
+			cert.KeyTypeDefaulted = true
 		}
 		cert.KeyStore.KeyType = plugin.KeyType(strings.ToLower(string(cert.KeyStore.KeyType)))
 		for j := range cert.Names {
@@ -276,6 +285,32 @@ func (c *Config) applyDefaults() {
 			}
 		}
 	}
+}
+
+// defaultKeyType is the key type of a certificate whose config sets none:
+// DefaultKeyType, except where moving from PreviousDefaultKeyType could
+// break a deployment, which keeps ecdsa-p256:
+//
+//   - a certificate with an aws-acm target: ACM refuses a reimport that
+//     changes the key type, and CloudFront does not take P-384 keys;
+//   - an azure-keyvault key store with reuse_key set, which asks Key Vault
+//     to keep the same key pair.
+//
+// Setting key_store.key_type overrides this. Where the key store or a
+// target can't use DefaultKeyType at all, the connector also keeps
+// ecdsa-p256 (see connector.BuildJob).
+func defaultKeyType(cert *Certificate) plugin.KeyType {
+	for _, t := range cert.Targets {
+		if t.Plugin == "aws-acm" {
+			return PreviousDefaultKeyType
+		}
+	}
+	if cert.KeyStore.Plugin == "azure-keyvault" {
+		if reuse, _ := cert.KeyStore.Settings["reuse_key"].(bool); reuse {
+			return PreviousDefaultKeyType
+		}
+	}
+	return DefaultKeyType
 }
 
 var (

@@ -110,7 +110,7 @@ certificates:
 		t.Errorf("defaults = %+v", cfg)
 	}
 	c := cfg.Certificates[0]
-	if c.KeyStore.Plugin != BuiltinLocal || c.KeyStore.KeyType != DefaultKeyType {
+	if c.KeyStore.Plugin != BuiltinLocal || c.KeyStore.KeyType != plugin.KeyTypeECDSAP384 || !c.KeyTypeDefaulted {
 		t.Errorf("key store defaults = %+v", c.KeyStore)
 	}
 	if c.Names[0] != "example.com" {
@@ -338,6 +338,58 @@ certificates:
 `))
 		if err != nil {
 			t.Errorf("key type %s: %v", kt, err)
+		}
+	}
+}
+
+func TestDefaultKeyType(t *testing.T) {
+	t.Setenv("KK_API_URL", "")
+	cfg, err := Parse(strings.NewReader(`
+certificates:
+  - id: 1
+    names: [a.example.com]
+    targets: [{ label: a, plugin: exec, command: [/bin/true] }]
+  - id: 2
+    names: [b.example.com]
+    key_store: { key_type: ECDSA-P384 }
+    targets: [{ label: a, plugin: exec, command: [/bin/true] }]
+  - id: 3
+    names: [c.example.com]
+    targets:
+      - { label: a, plugin: exec, command: [/bin/true] }
+      - { label: lb, plugin: aws-acm, region: eu-west-1, certificate_arn: "arn:aws:acm:eu-west-1:123456789012:certificate/x" }
+  - id: 4
+    names: [d.example.com]
+    key_store: { key_type: ecdsa-p384 }
+    targets:
+      - { label: lb, plugin: aws-acm, region: eu-west-1, certificate_arn: "arn:aws:acm:eu-west-1:123456789012:certificate/x" }
+  - id: 5
+    names: [e.example.com]
+    key_store: { plugin: azure-keyvault, vault: kv, certificate_name: web, reuse_key: true }
+  - id: 6
+    names: [f.example.com]
+    key_store: { plugin: azure-keyvault, vault: kv, certificate_name: web2 }
+plugins:
+  aws-acm: {}
+  azure-keyvault: {}
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	want := []struct {
+		kt        plugin.KeyType
+		defaulted bool
+	}{
+		{plugin.KeyTypeECDSAP384, true},  // the new default
+		{plugin.KeyTypeECDSAP384, false}, // set (and lowercased)
+		{plugin.KeyTypeECDSAP256, true},  // ACM can't change the key type on reimport
+		{plugin.KeyTypeECDSAP384, false}, // set explicitly for ACM
+		{plugin.KeyTypeECDSAP256, true},  // Key Vault keeps the key pair
+		{plugin.KeyTypeECDSAP384, true},
+	}
+	for i, c := range cfg.Certificates {
+		if c.KeyStore.KeyType != want[i].kt || c.KeyTypeDefaulted != want[i].defaulted {
+			t.Errorf("certificate %d: key type %s (defaulted %v), want %s (%v)", c.ID, c.KeyStore.KeyType, c.KeyTypeDefaulted, want[i].kt, want[i].defaulted)
 		}
 	}
 }

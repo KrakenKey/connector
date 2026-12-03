@@ -56,8 +56,8 @@ plugins, places such as key vaults and cloud load balancers.
 - The connector holds private keys and the access needed to deploy (file
   permissions, vault credentials). Run it where that access already lives.
 - An enrolled connector holds no long-lived API key. It has its own
-  Ed25519 identity key, created on the machine at enrollment, and trades a
-  signed request for an API key that lasts an hour. That key stays in
+  identity key (ECDSA P-384), created on the machine at enrollment, and
+  trades a signed request for an API key that lasts an hour. That key stays in
   memory and is limited to the scopes and certificates set for the
   connector in the dashboard. See [Enrollment](#enrollment).
 - Without enrollment, the connector uses an API key, which only needs access
@@ -553,10 +553,13 @@ key has to be stored on the machine.
 2. Run `krakenkey-connector enroll`. The token is read from the file named
    by `KK_ENROLLMENT_TOKEN_FILE`, then from the systemd credential
    `kk_enrollment_token`, then from `KK_ENROLLMENT_TOKEN`, with the same rules
-   as the API key. The connector creates an Ed25519 key pair, sends the
+   as the API key. The connector creates an ECDSA P-384 key pair, sends the
    public key with the token, and stores the private key and the connector
    id it gets back in `<data_dir>/identity/` (files `0600` in a `0700`
-   directory, checked like the key store's files).
+   directory, checked like the key store's files). A KrakenKey API that
+   does not support P-384 identity keys yet refuses the key before it looks
+   at the token; the connector then enrolls with an Ed25519 key and the same
+   token, and logs a warning.
 
 On each pass, the connector signs a request with its identity key and gets
 an API key that is valid for an hour. It keeps that key in memory, never on
@@ -576,10 +579,34 @@ ones with a `.bak-<time>` suffix; delete them once you no longer need them.
 `rotate-identity` replaces the identity key. The new key is written to
 `identity.key.next` first and becomes `identity.key` only after KrakenKey
 has accepted it. If the connector stops in between, the next run tries the
-current key, then the new one, and keeps whichever KrakenKey accepts.
+current key, then the new one, and keeps whichever KrakenKey accepts. The
+new key uses the best algorithm KrakenKey accepts, and never a weaker one
+than the current key.
 
-`validate` shows whether the connector is enrolled, its id, and whether a
-token exchange works.
+`validate` shows whether the connector is enrolled, its id, the algorithm
+of its identity key, and whether a token exchange works.
+
+### Identity key algorithms
+
+New identities use ECDSA P-384 (SHA-384). Connectors enrolled before that
+have an Ed25519 key, which keeps working. On its first token exchange, the
+`run` command learns from KrakenKey which algorithms it accepts; if that
+includes a better one than the current key, the connector rotates to it,
+as `rotate-identity` does, before it uses any API key. KrakenKey revokes
+the keys issued under the old identity key; nothing else changes, and the
+connector id stays the same. If KrakenKey refuses the rotation, the
+connector keeps the current key, logs a warning, and tries again on its
+next start. `validate` never rotates; it says when the next run will.
+
+A KrakenKey API without P-384 support keeps the connector on Ed25519, with
+a warning at each start. An installation can stop accepting Ed25519
+(`KK_CONNECTOR_ED25519_ALLOWED=false` on the API): an Ed25519 connector then
+gets a refusal it recognizes, rotates to P-384 and carries on.
+
+Each signed request names the key's algorithm, so a signature for one
+algorithm can't be used as one for another; a P-384 identity can't be
+rotated back to Ed25519. See the KrakenKey API reference for the exact
+messages.
 
 ### Status reporting
 
@@ -685,7 +712,7 @@ enrollment never send a summary.
 | `certificates[].id` | | KrakenKey certificate id. |
 | `certificates[].names` | | DNS names. Must equal the certificate's names. |
 | `certificates[].key_store.plugin` | `local` | Key store plugin. |
-| `certificates[].key_store.key_type` | `ecdsa-p256` | `ecdsa-p256`, `ecdsa-p384`, `rsa-2048`, `rsa-3072` (and `rsa-4096` for plugins that support it). |
+| `certificates[].key_store.key_type` | `ecdsa-p384` | `ecdsa-p256`, `ecdsa-p384`, `rsa-2048`, `rsa-3072` (and `rsa-4096` for plugins that support it). When unset: `ecdsa-p256` for a certificate with an `aws-acm` target or an `azure-keyvault` key store with `reuse_key`, and for a key store or target that can't use `ecdsa-p384` (with a warning). See [Default key type](#default-key-type). |
 | `certificates[].targets` | | Where the certificate goes. At least one, unless the key store adds one by itself (see [Implicit targets](#implicit-targets)). |
 | `certificates[].targets[].label` | | Name for logs and the audit log. Unique per certificate. |
 | `certificates[].targets[].plugin` | | `file`, `exec`, or an external plugin. |
@@ -694,6 +721,27 @@ enrollment never send a summary.
 | `certificates[].targets[].verify` | | How to check the deployment. See below. |
 
 Any other keys in a `key_store` or target block are settings for that plugin.
+
+### Default key type
+
+A certificate without `key_store.key_type` gets an `ecdsa-p384` key. The key
+type only matters when the connector creates a key, so certificates that
+used the earlier default, `ecdsa-p256`, move to P-384 on their next renewal.
+These keep `ecdsa-p256` unless `key_type` says otherwise:
+
+- certificates with an `aws-acm` target: ACM refuses a reimport that changes
+  the key type, and CloudFront does not take P-384 keys. To move such a
+  certificate to P-384, import a P-384 certificate in ACM yourself first and
+  then set `key_type: ecdsa-p384`;
+- certificates whose `azure-keyvault` key store sets `reuse_key: true`, which
+  asks Key Vault to keep the same key pair;
+- certificates whose key store or a target can't use P-384 (an older external
+  plugin, for example). `validate` and each pass show a warning; set
+  `key_type` to make the choice explicit.
+
+Set `key_type` whenever the systems that receive the certificate expect a
+particular key type. Application Gateway, for example, takes RSA keys only,
+so its certificates already set one.
 
 ### Implicit targets
 

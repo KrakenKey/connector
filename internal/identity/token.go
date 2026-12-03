@@ -2,7 +2,7 @@ package identity
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto"
 	"errors"
 	"log/slog"
 	"sync"
@@ -36,6 +36,26 @@ const minCache = time.Minute
 // which key KrakenKey has: the current key is tried first, then the
 // rotation key. Unless ReadOnly is set, the key that works is kept and the
 // other one removed.
+//
+// # Moving to a better key algorithm
+//
+// When Rotator is set and ReadOnly is not, the token source moves the
+// identity to the best algorithm both sides support (see
+// PreferredAlgorithms), which today takes an Ed25519 identity to ECDSA
+// P-384. It learns what KrakenKey supports from the first exchange: the
+// answer lists the accepted algorithms in keyAlgorithms, and a KrakenKey
+// that no longer accepts Ed25519 answers 403 with
+// api.CodeKeyAlgorithmNotAllowed. KrakenKey versions without P-384 send no
+// list; the identity then stays as it is and a warning is logged.
+//
+// The move is a rotation (Store.Rotate). It is tried once per token source,
+// on its first exchange, before any short-lived key has been handed out,
+// so no request in flight holds a key the rotation revokes; and once more
+// if KrakenKey later starts refusing the algorithm, since the connector
+// can't get keys otherwise.
+// If KrakenKey refuses it, the current key and the key already obtained
+// keep working. If the outcome is unknown, both keys stay on disk and the
+// token source settles at once which one KrakenKey has.
 type TokenSource struct {
 	API   Exchanger
 	Store *Store
@@ -43,6 +63,10 @@ type TokenSource struct {
 	// ReadOnly leaves the identity files alone (for validate, which does
 	// not hold the data directory lock).
 	ReadOnly bool
+	// Rotator, if set, lets the token source move the identity to a better
+	// key algorithm (see above). The caller must hold the data directory
+	// lock.
+	Rotator Rotator
 	// Now defaults to time.Now.
 	Now func() time.Time
 
@@ -52,6 +76,17 @@ type TokenSource struct {
 	expiresAt time.Time
 	refreshAt time.Time
 	failed    error
+	// exchanged is set after the first exchange that reached KrakenKey.
+	exchanged bool
+	// upgradeTried is set once the first exchange has been looked at for
+	// a better algorithm; refusalHandled once a refusal of the current
+	// algorithm has been.
+	upgradeTried   bool
+	refusalHandled bool
+	// accepted is what KrakenKey last said it accepts for new keys;
+	// acceptedKnown is false until KrakenKey has said anything.
+	accepted      []string
+	acceptedKnown bool
 }
 
 // NewTokenSource returns a token source for id.
@@ -78,21 +113,16 @@ func (s *TokenSource) APIKey(ctx context.Context) (string, error) {
 		return s.key, nil
 	}
 
-	tok, err := s.exchange(ctx, s.id.key)
-	var authErr *api.ConnectorAuthError
-	switch {
-	case err == nil && s.id.next != nil:
-		s.resolveRotation(false)
-	case errors.As(err, &authErr) && s.id.next != nil:
-		var nextErr error
-		tok, nextErr = s.exchange(ctx, s.id.next)
-		if nextErr == nil {
-			s.resolveRotation(true)
-			err = nil
-		} else if !errors.As(nextErr, new(*api.ConnectorAuthError)) {
-			err = nextErr
-		}
+	tok, err := s.exchangeSettled(ctx)
+	first := !s.exchanged
+	if err == nil || api.IsKeyAlgorithmNotAllowed(err) {
+		s.exchanged = true
 	}
+	if target, ok := s.upgradeTarget(first, err); ok {
+		tok, err = s.upgrade(ctx, target, tok, err)
+	}
+
+	var authErr *api.ConnectorAuthError
 	if errors.As(err, &authErr) {
 		s.failed = authErr
 		s.key = ""
@@ -121,18 +151,156 @@ func (s *TokenSource) ExpiresAt() time.Time {
 	return s.expiresAt
 }
 
-func (s *TokenSource) exchange(ctx context.Context, key ed25519.PrivateKey) (*api.ConnectorToken, error) {
+// RotationAlgorithm returns the algorithm a rotation should use: the best
+// one both this connector and KrakenKey support, as KrakenKey last said.
+// It is never worse than the current algorithm. Before KrakenKey has said
+// anything, and with KrakenKey versions that only know Ed25519, it is the
+// current algorithm, and supported is false.
+func (s *TokenSource) RotationAlgorithm() (alg Algorithm, supported bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current := s.id.Algorithm()
+	if !s.acceptedKnown {
+		return current, false
+	}
+	if a, ok := PickAlgorithm(s.accepted); ok && rank(a) >= rank(current) {
+		return a, true
+	}
+	return current, false
+}
+
+// exchangeSettled exchanges the current key, settling an unfinished
+// rotation on the way.
+func (s *TokenSource) exchangeSettled(ctx context.Context) (*api.ConnectorToken, error) {
+	tok, err := s.exchange(ctx, s.id.key)
+	if s.id.next == nil {
+		return tok, err
+	}
+	switch {
+	case err == nil:
+		s.resolveRotation(false)
+		return tok, nil
+	case api.IsKeyAlgorithmNotAllowed(err):
+		// KrakenKey checks the algorithm only after the signature, so it
+		// still has the current key: the rotation did not reach it.
+		s.resolveRotation(false)
+		return nil, err
+	case errors.As(err, new(*api.ConnectorAuthError)):
+		tok, nextErr := s.exchange(ctx, s.id.next)
+		if nextErr == nil {
+			s.resolveRotation(true)
+			return tok, nil
+		}
+		if !errors.As(nextErr, new(*api.ConnectorAuthError)) {
+			return nil, nextErr
+		}
+	}
+	return nil, err
+}
+
+func (s *TokenSource) exchange(ctx context.Context, key crypto.Signer) (*api.ConnectorToken, error) {
+	alg, err := algorithmOf(key)
+	if err != nil {
+		return nil, err
+	}
 	nonce, err := NewNonce()
 	if err != nil {
 		return nil, err
 	}
 	ts := Timestamp(s.now())
-	return s.API.ConnectorToken(ctx, api.ConnectorTokenRequest{
+	sig, err := sign(key, TokenMessageFor(alg, s.id.ConnectorID, ts, nonce))
+	if err != nil {
+		return nil, err
+	}
+	tok, err := s.API.ConnectorToken(ctx, api.ConnectorTokenRequest{
 		ConnectorID: s.id.ConnectorID,
 		Timestamp:   ts,
 		Nonce:       nonce,
-		Signature:   sign(key, TokenMessage(s.id.ConnectorID, ts, nonce)),
+		Signature:   sig,
 	})
+	var apiErr *api.APIError
+	switch {
+	case err == nil:
+		s.accepted, s.acceptedKnown = tok.KeyAlgorithms, tok.KeyAlgorithms != nil
+	case api.IsKeyAlgorithmNotAllowed(err) && errors.As(err, &apiErr):
+		s.accepted, s.acceptedKnown = apiErr.KeyAlgorithms, true
+	}
+	return tok, err
+}
+
+// upgradeTarget says whether to move the key now, and to what: on the
+// first exchange that worked, if KrakenKey lists a better algorithm, and on
+// a refusal of the current algorithm (once each). It logs, once, why an
+// Ed25519 identity stays as it is.
+func (s *TokenSource) upgradeTarget(first bool, err error) (Algorithm, bool) {
+	refused := api.IsKeyAlgorithmNotAllowed(err)
+	switch {
+	case refused && !s.refusalHandled:
+		s.refusalHandled = true
+	case !refused && err == nil && first && !s.upgradeTried:
+	default:
+		return "", false
+	}
+	s.upgradeTried = true
+	current := s.id.Algorithm()
+	if !s.acceptedKnown {
+		if current == Ed25519 {
+			s.Log.Warn("this KrakenKey does not support ECDSA P-384 connector keys yet; keeping the Ed25519 identity key " +
+				"(the connector moves to P-384 by itself once KrakenKey supports it)")
+		}
+		return "", false
+	}
+	target, ok := PickAlgorithm(s.accepted)
+	if !ok && refused {
+		// The refusal should list what is accepted; if not, use the default.
+		target, ok = DefaultAlgorithm, true
+	}
+	if !ok || target == current || rank(target) < rank(current) {
+		return "", false
+	}
+	if s.ReadOnly || s.Rotator == nil {
+		if s.ReadOnly {
+			s.Log.Warn("the identity key is "+current.Name()+"; the next run moves it to "+target.Name(),
+				"connector_id", s.id.ConnectorID)
+		}
+		return "", false
+	}
+	return target, true
+}
+
+// rank orders algorithms by PreferredAlgorithms: higher is better.
+func rank(a Algorithm) int {
+	for i, p := range PreferredAlgorithms {
+		if p == a {
+			return len(PreferredAlgorithms) - i
+		}
+	}
+	return 0
+}
+
+// upgrade rotates the identity to target. tok and err are the result of
+// the exchange that led here; they are returned when the rotation is
+// refused, since the current key is then unchanged.
+func (s *TokenSource) upgrade(ctx context.Context, target Algorithm, tok *api.ConnectorToken, err error) (*api.ConnectorToken, error) {
+	from := s.id.Algorithm()
+	s.Log.Info("moving the identity key to "+target.Name(), "connector_id", s.id.ConnectorID, "from", from.Name())
+	rotErr := s.Store.Rotate(ctx, s.Rotator, s.id, target, s.now())
+	switch {
+	case rotErr == nil:
+		s.Log.Info("moved the identity key to "+target.Name()+"; keys issued under the old key were revoked",
+			"connector_id", s.id.ConnectorID)
+		// The key from the exchange above was revoked with the old key.
+		return s.exchange(ctx, s.id.key)
+	case s.id.next != nil:
+		// KrakenKey may or may not have the new key (or has it and the
+		// rename failed): find out now, so no revoked key is used.
+		s.Log.Warn("the identity key rotation did not finish; settling which key KrakenKey has", "error", rotErr)
+		return s.exchangeSettled(ctx)
+	default:
+		s.Log.Warn("could not move the identity key to "+target.Name()+"; keeping the "+from.Name()+" key",
+			"connector_id", s.id.ConnectorID, "error", rotErr)
+		return tok, err
+	}
 }
 
 // resolveRotation settles an unfinished rotation: nextWorks says whether

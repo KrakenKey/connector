@@ -629,3 +629,71 @@ func TestRunWithShareConfigOff(t *testing.T) {
 		t.Errorf("exit %d\n%s", code, errOut.String())
 	}
 }
+
+func TestIdentityMovesToP384AfterKrakenKeyUpgrade(t *testing.T) {
+	srv := fakekk.New(t)
+	srv.Fallback = certsNeedConnectorKey(srv)
+	srv.Legacy = true // KrakenKey before ECDSA P-384 identity keys
+	enrollEnv(t, srv)
+	cfg := writeConfig(t)
+	dataDir := filepath.Join(filepath.Dir(cfg), "data")
+
+	srv.AddEnrollmentToken("kkce_cmd_token_0123456789abcdef", "edge-1")
+	t.Setenv("KK_ENROLLMENT_TOKEN", "kkce_cmd_token_0123456789abcdef")
+	var out, errOut bytes.Buffer
+	if code := run([]string{"enroll", "--config", cfg}, &out, &errOut); code != exitOK {
+		t.Fatalf("enroll: exit %d\n%s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "key Ed25519") || !strings.Contains(errOut.String(), "does not support ECDSA P-384") {
+		t.Errorf("fallback enrollment:\n%s\n%s", out.String(), errOut.String())
+	}
+	id := connectorID(t, dataDir)
+
+	// The connector keeps running on Ed25519 while KrakenKey is older.
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"run", "--once", "--config", cfg}, &out, &errOut); code != exitFailed {
+		t.Fatalf("run: exit %d\n%s", code, errOut.String())
+	}
+	if srv.RotateCalls() != 0 || srv.Connector(id).KeyAlgorithm != fakekk.AlgEd25519 {
+		t.Fatal("rotated against an older KrakenKey")
+	}
+
+	// After KrakenKey is upgraded, the next run moves the key, and validate
+	// (read-only) shows it.
+	srv.Legacy = false
+	errOut.Reset()
+	if code := run([]string{"run", "--once", "--config", cfg}, &out, &errOut); code != exitFailed {
+		t.Fatalf("run after the upgrade: exit %d\n%s", code, errOut.String())
+	}
+	if srv.RotateCalls() != 1 || srv.Connector(id).KeyAlgorithm != fakekk.AlgECDSAP384 {
+		t.Fatalf("%d rotations, server key %s\n%s", srv.RotateCalls(), srv.Connector(id).KeyAlgorithm, errOut.String())
+	}
+	if strings.Contains(errOut.String(), "PRIVATE KEY") {
+		t.Error("key printed")
+	}
+	out.Reset()
+	if code := run([]string{"validate", "--config", cfg}, &out, &errOut); !strings.Contains(out.String(), "key ECDSA P-384") ||
+		!strings.Contains(out.String(), "exchange works") {
+		t.Errorf("validate after the move: exit %d\n%s", code, out.String())
+	}
+}
+
+func TestRotateIdentityWhenEd25519IsNoLongerAllowed(t *testing.T) {
+	srv := fakekk.New(t)
+	srv.Legacy = true
+	enrollEnv(t, srv)
+	cfg := writeConfig(t)
+	enrollOK(t, srv, cfg)
+	id := connectorID(t, filepath.Join(filepath.Dir(cfg), "data"))
+	srv.Legacy = false
+	srv.NoEd25519 = true
+
+	var out, errOut bytes.Buffer
+	if code := run([]string{"rotate-identity", "--config", cfg}, &out, &errOut); code != exitOK {
+		t.Fatalf("rotate-identity: exit %d\n%s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "to a new ECDSA P-384 key") || srv.Connector(id).KeyAlgorithm != fakekk.AlgECDSAP384 {
+		t.Errorf("rotate-identity:\n%s\n%s", out.String(), errOut.String())
+	}
+}
