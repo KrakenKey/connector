@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"time"
 
@@ -272,6 +273,13 @@ func BuildJob(ctx context.Context, cert config.Certificate, r Resolver) (deploy.
 		rep.Problems = append(rep.Problems, "targets must list at least one target (key store "+cert.KeyStore.Plugin+" adds none by itself)")
 	}
 
+	if kt, why := previousDefaultKeyType(cert, ksCaps, targets); kt != "" {
+		cert.KeyStore.KeyType, job.Cert.KeyStore.KeyType = kt, kt
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf(
+			"key_store.key_type is not set, and %s cannot use the default %s; using %s. Set key_store.key_type to choose",
+			why, config.DefaultKeyType, kt))
+	}
+
 	job.Cert.Targets = make([]config.Target, 0, len(targets))
 	for _, c := range targets {
 		job.Cert.Targets = append(job.Cert.Targets, c.tj.Config)
@@ -284,6 +292,40 @@ func BuildJob(ctx context.Context, cert config.Certificate, r Resolver) (deploy.
 		job.Targets = append(job.Targets, c.tj)
 	}
 	return job, rep
+}
+
+// previousDefaultKeyType returns config.PreviousDefaultKeyType, and which
+// plugin needs it, when the config sets no key type, and the key store or a
+// target can't use config.DefaultKeyType but all of them can use the
+// previous default. A key store or target written before the default
+// changed keeps working that way. Otherwise it returns "".
+func previousDefaultKeyType(cert config.Certificate, ksCaps *plugin.KeyStoreCapabilities, targets []*checkedTarget) (plugin.KeyType, string) {
+	if !cert.KeyTypeDefaulted || cert.KeyStore.KeyType != config.DefaultKeyType || ksCaps == nil {
+		return "", ""
+	}
+	prev := config.PreviousDefaultKeyType
+	why := ""
+	if !slices.Contains(ksCaps.KeyTypes, config.DefaultKeyType) {
+		why = "key store " + cert.KeyStore.Plugin
+	}
+	if !slices.Contains(ksCaps.KeyTypes, prev) {
+		return "", ""
+	}
+	for _, c := range targets {
+		if c.caps == nil || len(c.caps.KeyTypes) == 0 {
+			continue
+		}
+		if !slices.Contains(c.caps.KeyTypes, prev) {
+			return "", ""
+		}
+		if why == "" && !slices.Contains(c.caps.KeyTypes, config.DefaultKeyType) {
+			why = "target " + c.tr.Label
+		}
+	}
+	if why == "" {
+		return "", ""
+	}
+	return prev, why
 }
 
 // matchTarget matches a checked target with the key store and resolves

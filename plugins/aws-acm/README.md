@@ -127,6 +127,11 @@ documentation of the service you use before picking anything else. The
 connector cannot see which services use the certificate, so it does not
 check this for you.
 
+The connector's default key type is `ecdsa-p384`, but a certificate with an
+`aws-acm` target and no `key_store.key_type` keeps `ecdsa-p256`, the earlier
+default: ACM cannot change the key type on reimport, and CloudFront does not
+take P-384. Set `key_type` in the config to say which one you want.
+
 ### Verify window
 
 The default verify window is 10 minutes. Load balancers serve a re-imported

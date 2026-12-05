@@ -101,6 +101,12 @@ type APIError struct {
 	StatusCode int             `json:"statusCode"`
 	RawMessage json.RawMessage `json:"message"`
 	ErrorText  string          `json:"error"`
+	// Code tells some errors apart, for example plan_limit_exceeded or
+	// CodeKeyAlgorithmNotAllowed. Empty for most.
+	Code string `json:"code,omitempty"`
+	// KeyAlgorithms comes with CodeKeyAlgorithmNotAllowed: the algorithms
+	// KrakenKey accepts, preferred first.
+	KeyAlgorithms []string `json:"keyAlgorithms,omitempty"`
 }
 
 // Message returns the API's message. Validation errors send a list of

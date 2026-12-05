@@ -3,6 +3,8 @@ package identity
 import (
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
@@ -30,15 +32,31 @@ func newClient(srv *fakekk.Server) *api.Client {
 
 func enroll(t *testing.T, srv *fakekk.Server, dataDir string) (*Store, *Identity) {
 	t.Helper()
+	return enrollAlg(t, srv, dataDir, "")
+}
+
+// enrollAlg enrolls with a key of alg ("" for the default).
+func enrollAlg(t *testing.T, srv *fakekk.Server, dataDir string, alg Algorithm) (*Store, *Identity) {
+	t.Helper()
 	srv.AddEnrollmentToken(enrollToken, "edge-1")
 	store := NewStore(dataDir)
 	res, err := store.Enroll(context.Background(), newClient(srv), EnrollOptions{
 		Token: enrollToken, Version: "test", OS: "linux", Arch: "amd64", APIURL: srv.URL, Now: time.Now(),
+		Algorithm: alg,
 	})
 	if err != nil {
 		t.Fatalf("Enroll: %v", err)
 	}
 	return store, res.Identity
+}
+
+// sameKey reports whether two private keys are the same key.
+func sameKey(a, b crypto.Signer) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	type equaler interface{ Equal(crypto.PublicKey) bool }
+	return a.Public().(equaler).Equal(b.Public())
 }
 
 func checkMode(t *testing.T, path string, want os.FileMode) {
@@ -83,7 +101,7 @@ func TestEnrollStoresIdentity(t *testing.T) {
 	if err != nil || loaded == nil {
 		t.Fatalf("Load: %v %v", loaded, err)
 	}
-	if loaded.ConnectorID != id.ConnectorID || loaded.APIURL != srv.URL || !loaded.key.Equal(id.key) {
+	if loaded.ConnectorID != id.ConnectorID || loaded.APIURL != srv.URL || !sameKey(loaded.key, id.key) {
 		t.Errorf("loaded %+v", loaded.Meta)
 	}
 }
@@ -130,7 +148,7 @@ func TestEnrollRefusesToReenroll(t *testing.T) {
 		checkMode(t, b, 0o600)
 	}
 	oldKey, err := store.readKey(filepath.Base(res.Backups[0]))
-	if err != nil || !oldKey.Equal(first.key) {
+	if err != nil || !sameKey(oldKey, first.key) {
 		t.Errorf("backup %s does not hold the old key: %v", res.Backups[0], err)
 	}
 	if got, _ := store.Load(); got.ConnectorID != res.Identity.ConnectorID {
@@ -173,21 +191,35 @@ func TestLoadNotEnrolled(t *testing.T) {
 }
 
 func TestIdentityNeverPrintsKeys(t *testing.T) {
-	srv := fakekk.New(t)
-	_, id := enroll(t, srv, t.TempDir())
-	var buf bytes.Buffer
-	log := slog.New(slog.NewJSONHandler(&buf, nil))
-	log.Info("x", "identity", id)
-	out := buf.String() + fmt.Sprintf("%v %+v %#v %s", id, id, id, id)
-	seedHex := fmt.Sprintf("%x", id.key.Seed())
-	seedB64 := base64.StdEncoding.EncodeToString(id.key.Seed())
-	for _, leak := range []string{seedHex[:16], seedB64[:16], "PRIVATE KEY"} {
-		if strings.Contains(out, leak) {
-			t.Errorf("key material printed: %s", out)
-		}
-	}
-	if !strings.Contains(out, id.ConnectorID) {
-		t.Errorf("connector id missing: %s", out)
+	for _, alg := range []Algorithm{ECDSAP384, Ed25519} {
+		t.Run(string(alg), func(t *testing.T) {
+			srv := fakekk.New(t)
+			_, id := enrollAlg(t, srv, t.TempDir(), alg)
+			var buf bytes.Buffer
+			log := slog.New(slog.NewJSONHandler(&buf, nil))
+			log.Info("x", "identity", id)
+			out := buf.String() + fmt.Sprintf("%v %+v %#v %s", id, id, id, id)
+			var secret []byte
+			switch k := id.key.(type) {
+			case ed25519.PrivateKey:
+				secret = k.Seed()
+			case *ecdsa.PrivateKey:
+				var err error
+				if secret, err = k.Bytes(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			secretHex := fmt.Sprintf("%x", secret)
+			secretB64 := base64.StdEncoding.EncodeToString(secret)
+			for _, leak := range []string{secretHex[:16], secretB64[:16], "PRIVATE KEY"} {
+				if strings.Contains(out, leak) {
+					t.Errorf("key material printed: %s", out)
+				}
+			}
+			if !strings.Contains(out, id.ConnectorID) {
+				t.Errorf("connector id missing: %s", out)
+			}
+		})
 	}
 }
 
@@ -322,17 +354,17 @@ func TestRotate(t *testing.T) {
 	srv := fakekk.New(t)
 	store, id := enroll(t, srv, t.TempDir())
 	oldKey := id.key
-	if err := store.Rotate(context.Background(), newClient(srv), id, time.Now()); err != nil {
+	if err := store.Rotate(context.Background(), newClient(srv), id, ECDSAP384, time.Now()); err != nil {
 		t.Fatalf("Rotate: %v", err)
 	}
-	if id.key.Equal(oldKey) {
+	if sameKey(id.key, oldKey) {
 		t.Fatal("key not replaced in memory")
 	}
 	if !srv.Connector(id.ConnectorID).PublicKey.Equal(id.key.Public()) {
 		t.Error("the server does not hold the new key")
 	}
 	loaded, err := store.Load()
-	if err != nil || !loaded.key.Equal(id.key) || loaded.RotationPending() {
+	if err != nil || !sameKey(loaded.key, id.key) || loaded.RotationPending() {
 		t.Fatalf("after rotation: %v, pending %v", err, loaded.RotationPending())
 	}
 	checkMode(t, filepath.Join(store.Dir(), KeyFile), 0o600)
@@ -352,12 +384,12 @@ func TestRotateRefused(t *testing.T) {
 	store, id := enroll(t, srv, t.TempDir())
 	oldKey := id.key
 	srv.RotateStatus = 401
-	err := store.Rotate(context.Background(), newClient(srv), id, time.Now())
+	err := store.Rotate(context.Background(), newClient(srv), id, ECDSAP384, time.Now())
 	if !errors.As(err, new(*api.ConnectorAuthError)) {
 		t.Fatalf("refused rotation: %v", err)
 	}
 	loaded, _ := store.Load()
-	if !loaded.key.Equal(oldKey) || loaded.RotationPending() {
+	if !sameKey(loaded.key, oldKey) || loaded.RotationPending() {
 		t.Error("a refused rotation changed the identity files")
 	}
 }
@@ -384,14 +416,14 @@ func TestRotationCrashSafety(t *testing.T) {
 			srv := fakekk.New(t)
 			store, id := enroll(t, srv, t.TempDir())
 			oldKey := id.key
-			err := store.Rotate(context.Background(), lostAnswer{newClient(srv), delivered}, id, time.Now())
+			err := store.Rotate(context.Background(), lostAnswer{newClient(srv), delivered}, id, ECDSAP384, time.Now())
 			if !errors.Is(err, ErrRotationUnknown) {
 				t.Fatalf("Rotate: %v", err)
 			}
 
 			// What a restarted connector finds: both keys, old one current.
 			loaded, err := store.Load()
-			if err != nil || !loaded.key.Equal(oldKey) || !loaded.RotationPending() {
+			if err != nil || !sameKey(loaded.key, oldKey) || !loaded.RotationPending() {
 				t.Fatalf("after an interrupted rotation: %v pending=%v", err, loaded.RotationPending())
 			}
 			newKey := loaded.next
@@ -417,10 +449,10 @@ func TestRotationCrashSafety(t *testing.T) {
 			if delivered {
 				want = newKey
 			}
-			if final.RotationPending() || !final.key.Equal(want) {
+			if final.RotationPending() || !sameKey(final.key, want) {
 				t.Errorf("settled on the wrong key (pending %v)", final.RotationPending())
 			}
-			if !srv.Connector(id.ConnectorID).PublicKey.Equal(want.Public().(ed25519.PublicKey)) {
+			if !srv.Connector(id.ConnectorID).PublicKey.Equal(want.Public()) {
 				t.Error("server and connector disagree")
 			}
 		})

@@ -8,22 +8,30 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
 
 // EnrollRequest is the body of POST /connectors/enroll.
 type EnrollRequest struct {
-	Token     string `json:"token"`
-	PublicKey string `json:"publicKey"`
-	Version   string `json:"version"`
-	OS        string `json:"os"`
-	Arch      string `json:"arch"`
+	Token string `json:"token"`
+	// KeyAlgorithm names the algorithm of PublicKey. It is left out for
+	// Ed25519, which is what KrakenKey assumes without it, so an Ed25519
+	// enrollment is exactly what older connectors send.
+	KeyAlgorithm string `json:"keyAlgorithm,omitempty"`
+	PublicKey    string `json:"publicKey"`
+	Version      string `json:"version"`
+	OS           string `json:"os"`
+	Arch         string `json:"arch"`
 }
 
 // EnrollResponse is returned by POST /connectors/enroll.
 type EnrollResponse struct {
 	ConnectorID string `json:"connectorId"`
 	Name        string `json:"name"`
+	// KeyAlgorithm is the algorithm KrakenKey stored; empty from versions
+	// of KrakenKey that only know Ed25519.
+	KeyAlgorithm string `json:"keyAlgorithm,omitempty"`
 }
 
 // ConnectorTokenRequest is the body of POST /connectors/token.
@@ -39,15 +47,55 @@ type ConnectorTokenRequest struct {
 type ConnectorToken struct {
 	APIKey    string    `json:"apiKey"`
 	ExpiresAt time.Time `json:"expiresAt"`
+	// KeyAlgorithm is the algorithm KrakenKey has for the connector's key.
+	KeyAlgorithm string `json:"keyAlgorithm,omitempty"`
+	// KeyAlgorithms lists the algorithms KrakenKey accepts for a new key,
+	// preferred first. Nil from versions of KrakenKey that only know
+	// Ed25519.
+	KeyAlgorithms []string `json:"keyAlgorithms,omitempty"`
 }
 
 // RotateRequest is the body of POST /connectors/rotate.
 type RotateRequest struct {
-	ConnectorID  string `json:"connectorId"`
-	NewPublicKey string `json:"newPublicKey"`
-	Timestamp    string `json:"timestamp"`
-	Nonce        string `json:"nonce"`
-	Signature    string `json:"signature"`
+	ConnectorID string `json:"connectorId"`
+	// NewKeyAlgorithm is left out for an Ed25519 to Ed25519 rotation, which
+	// is then exactly what older connectors send.
+	NewKeyAlgorithm string `json:"newKeyAlgorithm,omitempty"`
+	NewPublicKey    string `json:"newPublicKey"`
+	Timestamp       string `json:"timestamp"`
+	Nonce           string `json:"nonce"`
+	// Signature is by the current key.
+	Signature string `json:"signature"`
+	// NewKeySignature is by the new key over the same message; set for
+	// every rotation that uses the V2 message.
+	NewKeySignature string `json:"newKeySignature,omitempty"`
+}
+
+// CodeKeyAlgorithmNotAllowed is the code of the 403 KrakenKey answers
+// when it no longer accepts the connector's key algorithm. The connector
+// can still rotate to an accepted one.
+const CodeKeyAlgorithmNotAllowed = "connector_key_algorithm_not_allowed"
+
+// IsKeyAlgorithmNotAllowed reports whether err is KrakenKey refusing the
+// algorithm of the connector's key (see CodeKeyAlgorithmNotAllowed).
+func IsKeyAlgorithmNotAllowed(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden &&
+		apiErr.Code == CodeKeyAlgorithmNotAllowed
+}
+
+// IsUnsupportedKeyAlgorithm reports whether err is how a KrakenKey version
+// that only knows Ed25519 answers an enrollment with another key: a 400
+// from request validation, before the enrollment token is looked at. That
+// version strips the unknown keyAlgorithm field and then finds publicKey
+// is not 32 bytes; its message names a "32-byte Ed25519 public key",
+// which later versions never send for a key of another algorithm.
+func IsUnsupportedKeyAlgorithm(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	return strings.Contains(apiErr.Message(), "32-byte Ed25519 public key")
 }
 
 // EnrollmentTokenError means KrakenKey refused the enrollment token: it is

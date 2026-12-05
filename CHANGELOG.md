@@ -8,6 +8,47 @@ protocol and the KrakenKey API the connector uses.
 
 ## [Unreleased]
 
+### Changed
+
+- The default `key_store.key_type` is now `ecdsa-p384` (it was
+  `ecdsa-p256`). The key type is used only when the connector creates a key,
+  so certificates that don't set `key_type` move to P-384 on their next
+  renewal; nothing changes before then. These keep `ecdsa-p256` unless
+  `key_type` is set: certificates with an `aws-acm` target (ACM refuses a
+  reimport that changes the key type, and CloudFront does not take P-384),
+  certificates whose `azure-keyvault` key store sets `reuse_key: true`, and
+  certificates whose key store or target can't use P-384 (with a warning in
+  `validate` and each pass). Set `key_type` if a system that receives the
+  certificate needs a particular key type. `validate` shows the key type a
+  certificate will actually use.
+- New connector identities use an ECDSA P-384 key (SHA-384, signatures in
+  ASN.1 DER, the public key sent as its SubjectPublicKeyInfo) instead of
+  Ed25519. Each signed request names the algorithm, so a signature can't be
+  used for another one.
+
+### Added
+
+- Identity keys move to ECDSA P-384 by themselves. On its first token
+  exchange, `run` learns which algorithms KrakenKey accepts; an Ed25519
+  identity is then rotated to P-384 before any API key is used, with the
+  same safeguards as `rotate-identity` (the new key goes to
+  `identity.key.next`, `0600`, and replaces `identity.key` only once
+  KrakenKey has accepted it). A refused rotation keeps the current key and
+  is tried again on the next start; an interrupted one is settled at once.
+  The rotation proves possession of both keys: the current key and the new
+  key sign the same message. Rotating revokes the keys issued under the old
+  key, as before, and the connector id stays the same. `validate` never
+  rotates; it reports the key algorithm and says when the next run will
+  move it.
+- Older KrakenKey APIs keep working: enrollment falls back to Ed25519 (with
+  the same token) when the API does not support P-384 keys, and the
+  connector stays on Ed25519 with a warning until the API does. When the
+  API no longer accepts Ed25519 keys (403 with
+  `connector_key_algorithm_not_allowed`), the connector rotates to P-384 and
+  carries on, and `rotate-identity` still works.
+- `rotate-identity` rotates to the best algorithm KrakenKey accepts, never
+  to a weaker one than the current key, and says which one it used.
+
 ## [v0.3.1] - 2026-10-14
 
 ### Fixed

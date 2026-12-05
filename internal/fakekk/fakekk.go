@@ -5,12 +5,18 @@ package fakekk
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -22,15 +28,29 @@ import (
 	"unicode/utf16"
 )
 
+// PublicKey is an ed25519.PublicKey or a P-384 *ecdsa.PublicKey.
+type PublicKey interface {
+	Equal(crypto.PublicKey) bool
+}
+
+// Key algorithms, as the API names them.
+const (
+	AlgEd25519   = "ed25519"
+	AlgECDSAP384 = "ecdsa-p384"
+)
+
 // Connector is a connector KrakenKey knows.
 type Connector struct {
 	ID        string
 	Name      string
-	PublicKey ed25519.PublicKey
-	Revoked   bool
-	Version   string
-	OS        string
-	Arch      string
+	PublicKey PublicKey
+	// KeyAlgorithm is the algorithm stored with the key. Signed requests
+	// are verified with it only, never with one the request names.
+	KeyAlgorithm string
+	Revoked      bool
+	Version      string
+	OS           string
+	Arch         string
 }
 
 // Server is the fake.
@@ -61,6 +81,15 @@ type Server struct {
 	// ConfigStatus, if set, is returned by PUT and DELETE /connectors/config
 	// instead of storing or clearing the summary.
 	ConfigStatus int
+	// Legacy makes the fake answer like KrakenKey before ECDSA P-384
+	// identity keys: it knows only Ed25519, refuses other keys with that
+	// version's validation error, refuses the newer fields, and sends no
+	// keyAlgorithm(s) in its answers.
+	Legacy bool
+	// NoEd25519 is KK_CONNECTOR_ED25519_ALLOWED=false: Ed25519 enrollment
+	// and key exchange get a 403 with code connector_key_algorithm_not_allowed,
+	// but an Ed25519 connector can still rotate to P-384.
+	NoEd25519 bool
 
 	mu          sync.Mutex
 	tokens      map[string]string // enrollment token -> connector name
@@ -208,20 +237,40 @@ func (s *Server) noBearer(r *http.Request) {
 func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 	s.noBearer(r)
 	var body struct {
-		Token, PublicKey, Version, OS, Arch string
+		Token, KeyAlgorithm, PublicKey, Version, OS, Arch string
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		s.t.Errorf("enroll: bad body: %v", err)
 	}
-	pub, err := base64.StdEncoding.DecodeString(body.PublicKey)
-	if err != nil || len(pub) != ed25519.PublicKeySize {
-		s.t.Errorf("enroll: publicKey %q is not standard base64 of 32 bytes", body.PublicKey)
-	}
 	if body.Version == "" || body.OS == "" || body.Arch == "" {
 		s.t.Errorf("enroll: version/os/arch missing: %+v", body)
 	}
+	if body.KeyAlgorithm == AlgEd25519 {
+		s.t.Errorf("enroll: keyAlgorithm sent for an Ed25519 key; older KrakenKey versions refuse the field")
+	}
+	alg := body.KeyAlgorithm
+	if alg == "" || s.Legacy {
+		// That version's validation strips fields it doesn't know.
+		alg = AlgEd25519
+	}
+	pub, err := parsePublicKey(alg, body.PublicKey)
+	if err != nil && s.Legacy {
+		// What that version's validation answers, before the token is
+		// looked at.
+		badRequest(w, "publicKey must be the base64 of a 32-byte Ed25519 public key")
+		return
+	}
+	if err != nil {
+		s.t.Errorf("enroll: %v", err)
+		badRequest(w, err.Error())
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if alg == AlgEd25519 && s.NoEd25519 {
+		s.algorithmRefused(w)
+		return
+	}
 	name, ok := s.tokens[body.Token]
 	if !ok {
 		unauthorized(w, "Invalid enrollment token")
@@ -229,13 +278,96 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 	}
 	delete(s.tokens, body.Token)
 	id := newUUID()
-	s.connectors[id] = &Connector{ID: id, Name: name, PublicKey: pub, Version: body.Version, OS: body.OS, Arch: body.Arch}
-	writeJSON(w, http.StatusOK, map[string]string{"connectorId": id, "name": name})
+	s.connectors[id] = &Connector{ID: id, Name: name, PublicKey: pub, KeyAlgorithm: alg,
+		Version: body.Version, OS: body.OS, Arch: body.Arch}
+	resp := map[string]string{"connectorId": id, "name": name}
+	if !s.Legacy {
+		resp["keyAlgorithm"] = alg
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func badRequest(w http.ResponseWriter, msgs ...string) {
+	writeJSON(w, http.StatusBadRequest, map[string]any{"statusCode": 400, "message": msgs, "error": "Bad Request"})
+}
+
+// acceptedAlgorithms is what the fake accepts for keys, preferred first.
+func (s *Server) acceptedAlgorithms() []string {
+	if s.NoEd25519 {
+		return []string{AlgECDSAP384}
+	}
+	return []string{AlgECDSAP384, AlgEd25519}
+}
+
+func (s *Server) algorithmRefused(w http.ResponseWriter) {
+	writeJSON(w, http.StatusForbidden, map[string]any{
+		"statusCode":    403,
+		"error":         "Forbidden",
+		"message":       "Ed25519 connector keys are not accepted here; use ECDSA P-384",
+		"code":          "connector_key_algorithm_not_allowed",
+		"keyAlgorithms": s.acceptedAlgorithms(),
+	})
+}
+
+// parsePublicKey decodes a public key in the API's encoding for alg: the
+// raw 32 bytes for Ed25519, the SubjectPublicKeyInfo DER of an
+// uncompressed point for P-384, both in standard padded base64.
+func parsePublicKey(alg, b64 string) (PublicKey, error) {
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil || base64.StdEncoding.EncodeToString(raw) != b64 {
+		return nil, fmt.Errorf("public key %q is not standard padded base64", b64)
+	}
+	switch alg {
+	case AlgEd25519:
+		if len(raw) != ed25519.PublicKeySize {
+			return nil, fmt.Errorf("Ed25519 public key %q is not 32 bytes", b64)
+		}
+		return ed25519.PublicKey(raw), nil
+	case AlgECDSAP384:
+		if len(raw) != 120 {
+			return nil, fmt.Errorf("P-384 public key is %d bytes, not the 120 of an uncompressed SPKI", len(raw))
+		}
+		k, err := x509.ParsePKIXPublicKey(raw)
+		if err != nil {
+			return nil, fmt.Errorf("P-384 public key is not SPKI DER: %w", err)
+		}
+		pub, ok := k.(*ecdsa.PublicKey)
+		if !ok || pub.Curve != elliptic.P384() {
+			return nil, fmt.Errorf("public key is not ECDSA P-384")
+		}
+		return pub, nil
+	}
+	return nil, fmt.Errorf("unknown key algorithm %q", alg)
+}
+
+// verify checks a base64 signature by the rules of alg, and only those.
+func verify(alg string, pub PublicKey, msg []byte, sigB64 string) bool {
+	sig, err := base64.StdEncoding.DecodeString(sigB64)
+	if err != nil {
+		return false
+	}
+	switch alg {
+	case AlgEd25519:
+		k, ok := pub.(ed25519.PublicKey)
+		return ok && len(sig) == ed25519.SignatureSize && ed25519.Verify(k, msg, sig)
+	case AlgECDSAP384:
+		k, ok := pub.(*ecdsa.PublicKey)
+		if !ok || k.Curve != elliptic.P384() {
+			return false
+		}
+		digest := sha512.Sum384(msg)
+		return ecdsa.VerifyASN1(k, digest[:], sig)
+	}
+	return false
 }
 
 // checkAssertion verifies the parts every signed request shares and
-// returns the connector, or nil with a 401 written.
-func (s *Server) checkAssertion(w http.ResponseWriter, connectorID, timestamp, nonce, signature string, msg []byte) *Connector {
+// returns the connector, or nil with a 401 written. msgFor builds the
+// signed message for the connector's stored algorithm; extra, if set,
+// is one more check on the connector and that message.
+func (s *Server) checkAssertion(w http.ResponseWriter, connectorID, timestamp, nonce, signature string,
+	msgFor func(c *Connector) []byte, extra func(c *Connector, msg []byte) bool,
+) *Connector {
 	if !timestampRe.MatchString(timestamp) {
 		s.t.Errorf("timestamp %q is not RFC 3339 UTC with second precision", timestamp)
 	}
@@ -243,9 +375,8 @@ func (s *Server) checkAssertion(w http.ResponseWriter, connectorID, timestamp, n
 	if err != nil || !nonceRe.MatchString(nonce) || len(raw) < 16 || len(nonce) > 64 {
 		s.t.Errorf("nonce %q is not unpadded base64url of 16+ bytes, at most 64 characters", nonce)
 	}
-	sig, err := base64.StdEncoding.DecodeString(signature)
-	if err != nil || len(sig) != ed25519.SignatureSize {
-		s.t.Errorf("signature is not standard base64 of 64 bytes")
+	if _, err := base64.StdEncoding.DecodeString(signature); err != nil {
+		s.t.Errorf("signature is not standard base64")
 	}
 
 	c, ok := s.connectors[connectorID]
@@ -258,7 +389,12 @@ func (s *Server) checkAssertion(w http.ResponseWriter, connectorID, timestamp, n
 		unauthorized(w, "Invalid connector credentials")
 		return nil
 	}
-	if !ed25519.Verify(c.PublicKey, msg, sig) {
+	msg := msgFor(c)
+	if !verify(c.KeyAlgorithm, c.PublicKey, msg, signature) {
+		unauthorized(w, "Invalid connector credentials")
+		return nil
+	}
+	if extra != nil && !extra(c, msg) {
 		unauthorized(w, "Invalid connector credentials")
 		return nil
 	}
@@ -279,10 +415,21 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tokenCalls++
-	// The canonical message, written out here rather than shared with the
+	// The canonical messages, written out here rather than shared with the
 	// connector's code, so a change on either side shows up.
-	msg := "KRAKENKEY-CONNECTOR-TOKEN-V1\n" + body.ConnectorID + "\n" + body.Timestamp + "\n" + body.Nonce
-	if s.checkAssertion(w, body.ConnectorID, body.Timestamp, body.Nonce, body.Signature, []byte(msg)) == nil {
+	msgFor := func(c *Connector) []byte {
+		if c.KeyAlgorithm == AlgEd25519 {
+			return []byte("KRAKENKEY-CONNECTOR-TOKEN-V1\n" + body.ConnectorID + "\n" + body.Timestamp + "\n" + body.Nonce)
+		}
+		return []byte("KRAKENKEY-CONNECTOR-TOKEN-V2\n" + c.KeyAlgorithm + "\n" + body.ConnectorID + "\n" +
+			body.Timestamp + "\n" + body.Nonce)
+	}
+	c := s.checkAssertion(w, body.ConnectorID, body.Timestamp, body.Nonce, body.Signature, msgFor, nil)
+	if c == nil {
+		return
+	}
+	if c.KeyAlgorithm == AlgEd25519 && s.NoEd25519 {
+		s.algorithmRefused(w)
 		return
 	}
 	ttl := s.TokenTTL
@@ -291,15 +438,35 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	}
 	key := "kk_" + randHex(24)
 	s.issued[key] = body.ConnectorID
-	writeJSON(w, http.StatusOK, map[string]string{
+	resp := map[string]any{
 		"apiKey":    key,
 		"expiresAt": s.now().Add(ttl).UTC().Format("2006-01-02T15:04:05.000Z"),
-	})
+	}
+	if !s.Legacy {
+		resp["keyAlgorithm"] = c.KeyAlgorithm
+		resp["keyAlgorithms"] = s.acceptedAlgorithms()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// LiveKeys returns how many issued keys of a connector are still live.
+func (s *Server) LiveKeys(connectorID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, id := range s.issued {
+		if id == connectorID {
+			n++
+		}
+	}
+	return n
 }
 
 func (s *Server) rotate(w http.ResponseWriter, r *http.Request) {
 	s.noBearer(r)
-	var body struct{ ConnectorID, NewPublicKey, Timestamp, Nonce, Signature string }
+	var body struct {
+		ConnectorID, NewKeyAlgorithm, NewPublicKey, Timestamp, Nonce, Signature, NewKeySignature string
+	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		s.t.Errorf("rotate: bad body: %v", err)
 	}
@@ -310,16 +477,66 @@ func (s *Server) rotate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, s.RotateStatus, map[string]any{"statusCode": s.RotateStatus, "message": "rotation refused"})
 		return
 	}
-	newPub, err := base64.StdEncoding.DecodeString(body.NewPublicKey)
-	if err != nil || len(newPub) != ed25519.PublicKeySize {
-		s.t.Errorf("rotate: newPublicKey %q is not standard base64 of 32 bytes", body.NewPublicKey)
+	if s.Legacy {
+		// That version's validation strips fields it doesn't know.
+		body.NewKeyAlgorithm, body.NewKeySignature = "", ""
 	}
-	msg := "KRAKENKEY-CONNECTOR-ROTATE-V1\n" + body.ConnectorID + "\n" + body.NewPublicKey + "\n" + body.Timestamp + "\n" + body.Nonce
-	c := s.checkAssertion(w, body.ConnectorID, body.Timestamp, body.Nonce, body.Signature, []byte(msg))
+	newAlg := body.NewKeyAlgorithm
+	if newAlg == "" {
+		newAlg = AlgEd25519
+	}
+	newPub, err := parsePublicKey(newAlg, body.NewPublicKey)
+	if err != nil && s.Legacy {
+		badRequest(w, "newPublicKey must be the base64 of a 32-byte Ed25519 public key")
+		return
+	}
+	if err != nil {
+		s.t.Errorf("rotate: %v", err)
+		badRequest(w, err.Error())
+		return
+	}
+	v2 := func(c *Connector) bool { return c.KeyAlgorithm != AlgEd25519 || newAlg != AlgEd25519 }
+	msgFor := func(c *Connector) []byte {
+		if !v2(c) {
+			return []byte("KRAKENKEY-CONNECTOR-ROTATE-V1\n" + body.ConnectorID + "\n" + body.NewPublicKey + "\n" +
+				body.Timestamp + "\n" + body.Nonce)
+		}
+		return []byte("KRAKENKEY-CONNECTOR-ROTATE-V2\n" + c.KeyAlgorithm + "\n" + newAlg + "\n" + body.ConnectorID + "\n" +
+			body.NewPublicKey + "\n" + body.Timestamp + "\n" + body.Nonce)
+	}
+	// The new key must sign the same message: proof the connector holds it.
+	newKeySigned := func(c *Connector, msg []byte) bool {
+		if !v2(c) {
+			if body.NewKeyAlgorithm != "" || body.NewKeySignature != "" {
+				s.t.Errorf("rotate: an Ed25519 to Ed25519 rotation sent newKeyAlgorithm or newKeySignature")
+			}
+			return true
+		}
+		return verify(newAlg, newPub, msg, body.NewKeySignature)
+	}
+	c := s.checkAssertion(w, body.ConnectorID, body.Timestamp, body.Nonce, body.Signature, msgFor, newKeySigned)
 	if c == nil {
 		return
 	}
-	c.PublicKey = newPub
+	if c.PublicKey.Equal(newPub) {
+		badRequest(w, "newPublicKey is the current key")
+		return
+	}
+	if newAlg == AlgEd25519 && c.KeyAlgorithm != AlgEd25519 {
+		badRequest(w, "an ECDSA P-384 identity key can't be replaced by an Ed25519 key")
+		return
+	}
+	if newAlg == AlgEd25519 && s.NoEd25519 {
+		s.algorithmRefused(w)
+		return
+	}
+	c.PublicKey, c.KeyAlgorithm = newPub, newAlg
+	// Like KrakenKey, rotating revokes every key issued so far.
+	for k, cid := range s.issued {
+		if cid == c.ID {
+			delete(s.issued, k)
+		}
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

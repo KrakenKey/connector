@@ -2,7 +2,7 @@ package identity
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto"
 	"fmt"
 	"os"
 	"time"
@@ -28,7 +28,9 @@ type EnrollOptions struct {
 	// Force enrolls even if an identity exists. The old files are kept
 	// with a .bak-<time> suffix.
 	Force bool
-	Now   time.Time
+	// Algorithm of the new key; DefaultAlgorithm when empty.
+	Algorithm Algorithm
+	Now       time.Time
 }
 
 // EnrollResult says what Enroll did.
@@ -36,6 +38,9 @@ type EnrollResult struct {
 	Identity *Identity
 	// Backups are the old identity files kept by a forced enrollment.
 	Backups []string
+	// FellBack is set when KrakenKey does not support the algorithm asked
+	// for and the connector enrolled with Ed25519 instead.
+	FellBack bool
 }
 
 // Enroll creates an identity key, registers its public key with KrakenKey
@@ -45,6 +50,12 @@ type EnrollResult struct {
 // The new key is written to disk before KrakenKey is called, so a full or
 // read-only disk is found before the single-use token is spent. The old
 // identity, if any, stays in place until KrakenKey has accepted the new one.
+//
+// A KrakenKey version that only knows Ed25519 refuses another key with a
+// 400 before it looks at the token (see api.IsUnsupportedKeyAlgorithm).
+// Enroll then enrolls with an Ed25519 key and the same token, and sets
+// EnrollResult.FellBack; the connector moves to the better key by itself
+// once KrakenKey supports it.
 func (s *Store) Enroll(ctx context.Context, client Enroller, opts EnrollOptions) (*EnrollResult, error) {
 	if err := securefs.EnsurePrivateDir(s.dir); err != nil {
 		return nil, fmt.Errorf("identity: %w", err)
@@ -59,26 +70,21 @@ func (s *Store) Enroll(ctx context.Context, client Enroller, opts EnrollOptions)
 		}
 	}
 
-	key, err := generateKey()
-	if err != nil {
-		return nil, fmt.Errorf("identity: generate key: %w", err)
+	alg := opts.Algorithm
+	if alg == "" {
+		alg = DefaultAlgorithm
 	}
-	if err := s.writeKey(newKeyFile, key); err != nil {
-		return nil, err
+	res := &EnrollResult{}
+	key, resp, err := s.enrollWith(ctx, client, opts, alg)
+	if err != nil && alg != Ed25519 && api.IsUnsupportedKeyAlgorithm(err) {
+		res.FellBack = true
+		key, resp, err = s.enrollWith(ctx, client, opts, Ed25519)
 	}
-	resp, err := client.Enroll(ctx, api.EnrollRequest{
-		Token:     opts.Token,
-		PublicKey: EncodePublicKey(key.Public().(ed25519.PublicKey)),
-		Version:   opts.Version,
-		OS:        opts.OS,
-		Arch:      opts.Arch,
-	})
 	if err != nil {
 		_ = s.removeIfExists(newKeyFile)
 		return nil, err
 	}
 
-	res := &EnrollResult{}
 	stamp := opts.Now.UTC().Format("20060102T150405Z")
 	for _, name := range []string{KeyFile, MetaFile, NextKeyFile} {
 		ok, err := s.exists(name)
@@ -106,4 +112,33 @@ func (s *Store) Enroll(ctx context.Context, client Enroller, opts EnrollOptions)
 	}
 	res.Identity = &Identity{Meta: meta, key: key}
 	return res, nil
+}
+
+// enrollWith creates a key of alg in newKeyFile and sends its public half
+// with the enrollment token.
+func (s *Store) enrollWith(ctx context.Context, client Enroller, opts EnrollOptions, alg Algorithm) (key crypto.Signer, resp *api.EnrollResponse, err error) {
+	if key, err = generateKey(alg); err != nil {
+		return nil, nil, fmt.Errorf("identity: generate key: %w", err)
+	}
+	if err := s.writeKey(newKeyFile, key); err != nil {
+		return nil, nil, err
+	}
+	pub, err := EncodePublicKey(key)
+	if err != nil {
+		return nil, nil, err
+	}
+	req := api.EnrollRequest{
+		Token:     opts.Token,
+		PublicKey: pub,
+		Version:   opts.Version,
+		OS:        opts.OS,
+		Arch:      opts.Arch,
+	}
+	if alg != Ed25519 {
+		req.KeyAlgorithm = string(alg)
+	}
+	if resp, err = client.Enroll(ctx, req); err != nil {
+		return nil, nil, err
+	}
+	return key, resp, nil
 }

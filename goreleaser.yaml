@@ -320,9 +320,9 @@ homebrew_casks:
     hooks:
       post:
         # The binary isn't notarized; drop the quarantine flag so macOS runs it.
-        install: |
-          if OS.mac?
-            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/krakenkey-connector"]
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/krakenkey-connector"]
           end
 
 checksum:
