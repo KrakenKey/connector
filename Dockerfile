@@ -1,4 +1,4 @@
-FROM golang:1.26-alpine AS build
+FROM golang:1.26.12-alpine AS build
 WORKDIR /src
 # Every module builds from its own go.mod; go.work is for local development.
 ENV CGO_ENABLED=0 GOOS=linux GOWORK=off

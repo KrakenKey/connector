@@ -8,6 +8,20 @@ protocol and the KrakenKey API the connector uses.
 
 ## [Unreleased]
 
+### Security
+
+- The connector and its plugins are built with Go 1.26.12 and
+  `golang.org/x/net` v0.64.0. On Go 1.26.11 with `x/net` v0.57.0 (connector,
+  aws-acm) or v0.58.0 (azure-keyvault, azure-appgateway), govulncheck found
+  these reachable: GO-2026-7049, GO-2026-7051, GO-2026-7052, GO-2026-7037 and
+  GO-2026-7039 in the standard library (`net/http`, `mime/multipart`), and
+  GO-2026-6603, GO-2026-6610, GO-2026-6611, GO-2026-6612, GO-2026-6617,
+  GO-2026-7051 and GO-2026-7052 in `x/net`. Every `go.mod` and `go.work` sets
+  `toolchain go1.26.12`, and CI, the release workflow and the Dockerfile build
+  stage pin Go 1.26.12 instead of `1.26`, so a build can't pick up an older
+  patch release. `x/net` v0.64.0 needs Go 1.26.0, so the `go` lines now read
+  `1.26.0`. CI runs govulncheck on the connector and on each plugin.
+
 ### Changed
 
 - The default `key_store.key_type` is now `ecdsa-p384` (it was
