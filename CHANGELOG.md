@@ -8,6 +8,8 @@ protocol and the KrakenKey API the connector uses.
 
 ## [Unreleased]
 
+## [v0.4.0] - 2026-12-11
+
 ### Security
 
 - The connector and its plugins are built with Go 1.26.12 and
@@ -370,7 +372,8 @@ together under one version.
   The README lists the cloud SDK variables that decide where plugins send
   keys and tokens.
 
-[Unreleased]: https://github.com/KrakenKey/connector/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/KrakenKey/connector/compare/v0.4.0...HEAD
+[v0.4.0]: https://github.com/KrakenKey/connector/compare/v0.3.1...v0.4.0
 [v0.3.1]: https://github.com/KrakenKey/connector/compare/v0.3.0...v0.3.1
 [v0.3.0]: https://github.com/KrakenKey/connector/compare/v0.2.0...v0.3.0
 [v0.2.0]: https://github.com/KrakenKey/connector/compare/v0.1.0...v0.2.0
