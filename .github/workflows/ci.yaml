@@ -19,11 +19,14 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.26'
+          go-version: '1.26.12'
           cache: true
 
       - name: Verify dependencies
         run: go mod verify
+
+      - name: Check for known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
       - name: Run golangci-lint
         run: |
@@ -68,7 +71,7 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.26'
+          go-version: '1.26.12'
           cache: true
           cache-dependency-path: ${{ matrix.dir }}/go.sum
 
@@ -76,6 +79,9 @@ jobs:
         run: |
           go mod verify
           go mod tidy -diff
+
+      - name: Check for known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
       - name: Run golangci-lint
         run: |
@@ -114,7 +120,7 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.26'
+          go-version: '1.26.12'
           cache: true
           cache-dependency-path: plugins/aws-acm/go.sum
 
@@ -133,7 +139,7 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.26'
+          go-version: '1.26.12'
           cache: true
 
       - name: Set up QEMU
@@ -253,7 +259,7 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.26'
+          go-version: '1.26.12'
           cache: true
 
       - name: Regenerate
