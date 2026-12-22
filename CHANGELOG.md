@@ -8,10 +8,9 @@ protocol and the KrakenKey API the connector uses.
 
 ## [Unreleased]
 
-### Security
+### Changed
 
-- The connector and its plugins are built with Go 1.27.5, which fixes
-  GO-2026-7038 in `encoding/json`. Go 1.26 has no fix for it.
+- The connector and its plugins are built with Go 1.27.5 (was 1.26.12).
 
 ### Fixed
 
