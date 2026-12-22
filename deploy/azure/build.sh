@@ -39,11 +39,13 @@ if [ "${USE_DOCKER:-0}" != 1 ] && command -v az >/dev/null 2>&1; then
 	# A throwaway Azure CLI config directory, so the pinned Bicep and the
 	# settings above do not touch the user's own Azure CLI setup.
 	azdir=$(mktemp -d "${TMPDIR:-/tmp}/azure-cli.XXXXXX")
-	AZURE_CONFIG_DIR="$azdir" sh -c "$build_cmd" sh "$BICEP_VERSION" "$dir/main.bicep" "$out" || {
-		rm -rf "$azdir"
-		exit 1
-	}
-	rm -rf "$azdir"
+	# Without telemetry off, az leaves a background process that can still
+	# write there during the cleanup. A leftover directory is no failure.
+	built=0
+	AZURE_CONFIG_DIR="$azdir" AZURE_CORE_COLLECT_TELEMETRY=false \
+		sh -c "$build_cmd" sh "$BICEP_VERSION" "$dir/main.bicep" "$out" || built=1
+	rm -rf "$azdir" || true
+	[ "$built" = 0 ] || exit 1
 else
 	outdir=$(dirname "$out")
 	docker run --rm \
