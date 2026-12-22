@@ -690,8 +690,9 @@ once a day. Like the status report, it is skipped when the pass stopped
 because KrakenKey refused the credentials or asked the connector to back
 off, a failure to send it is logged as a warning, and it never changes the
 outcome of a pass. A summary over KrakenKey's limits (such as 500
-certificates, or 50 targets per certificate) is cut, marked as truncated,
-and logged as a warning.
+certificates, 50 targets per certificate, or 2 MB in total) is cut, marked as
+truncated, and logged as a warning. To get under 2 MB, target settings are
+left out first, then whole certificates, both from the end of the list.
 
 To turn it off, set `krakenkey.share_config: false`. The connector then
 asks KrakenKey to delete any summary it stored before, once each time it
