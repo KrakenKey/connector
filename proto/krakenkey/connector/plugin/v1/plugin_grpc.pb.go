@@ -120,7 +120,6 @@ type KeyStoreServiceClient interface {
 	//   - KEY_FORMAT_PEM, KEY_FORMAT_PFX: only when exportable is true;
 	//     otherwise FAILED_PRECONDITION. PFX bundles include the certificates
 	//     passed to Complete.
-	//
 	// A format not listed in provides returns FAILED_PRECONDITION.
 	Export(ctx context.Context, in *ExportRequest, opts ...grpc.CallOption) (*ExportResponse, error)
 	// Release tells the key store that no target uses the key any more. The key
@@ -233,7 +232,6 @@ type KeyStoreServiceServer interface {
 	//   - KEY_FORMAT_PEM, KEY_FORMAT_PFX: only when exportable is true;
 	//     otherwise FAILED_PRECONDITION. PFX bundles include the certificates
 	//     passed to Complete.
-	//
 	// A format not listed in provides returns FAILED_PRECONDITION.
 	Export(context.Context, *ExportRequest) (*ExportResponse, error)
 	// Release tells the key store that no target uses the key any more. The key

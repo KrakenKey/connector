@@ -8,6 +8,10 @@ protocol and the KrakenKey API the connector uses.
 
 ## [Unreleased]
 
+### Changed
+
+- The connector and its plugins are built with Go 1.27.5 (was 1.26.12).
+
 ### Fixed
 
 - The config summary stays under KrakenKey's 2 MB request limit. A config with
