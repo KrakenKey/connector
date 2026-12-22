@@ -70,8 +70,9 @@ type ConfigSharer struct {
 	lastHash  string
 	lastSent  time.Time
 	cleared   bool
-	// unsupported is set once KrakenKey answers 404 or 405: it does not
-	// have the route, so nothing is sent until the connector restarts.
+	// unsupported is set once KrakenKey answers 404 or 405 (it does not
+	// have the route) or 413 (the summary is too large for it), so nothing
+	// is sent until the connector restarts.
 	unsupported bool
 }
 
@@ -142,6 +143,10 @@ func (s *ConfigSharer) Share(ctx context.Context) {
 		s.unsupported = true
 		s.Log.Debug("this KrakenKey version does not store config summaries; not sending them until the connector restarts")
 		return
+	case api.IsTooLarge(err):
+		s.unsupported = true
+		s.Log.Warn("the config summary is too large for KrakenKey; not sending it until the connector restarts", "error", err)
+		return
 	case err != nil:
 		s.Log.Warn("could not send the config summary to KrakenKey", "error", err)
 		return
@@ -185,8 +190,50 @@ func (s *ConfigSharer) Build() (api.ConfigSummary, []string) {
 		}
 		sum.Certificates = append(sum.Certificates, certificateSummary(cert, &cut))
 	}
+	cut = append(cut, fitSummary(&sum, api.MaxConfigSummaryBytes)...)
 	sum.Truncated = len(cut) > 0
 	return sum, cut
+}
+
+// fitSummary cuts sum until its JSON encoding is at most limit bytes, and
+// returns what it cut. Target settings go first, from the last certificate
+// back, then whole certificates from the end.
+func fitSummary(sum *api.ConfigSummary, limit int) []string {
+	size := jsonLen(*sum)
+	if size <= limit {
+		return nil
+	}
+	total := len(sum.Certificates)
+	stripped := 0
+	for i := total - 1; i >= 0 && size > limit; i-- {
+		cert := &sum.Certificates[i]
+		before := jsonLen(*cert)
+		for j := range cert.Targets {
+			cert.Targets[j].Settings = map[string]any{}
+		}
+		if after := jsonLen(*cert); after < before {
+			size -= before - after
+			stripped++
+		}
+	}
+	keep := total
+	for ; keep > 0 && size > limit; keep-- {
+		size -= jsonLen(sum.Certificates[keep-1]) + 1 // and its comma
+	}
+	sum.Certificates = sum.Certificates[:keep]
+
+	cut := []string{fmt.Sprintf("size: target settings of %d of %d certificates", stripped, total)}
+	if keep < total {
+		cut = append(cut, fmt.Sprintf("size: %d of %d certificates", keep, total))
+	}
+	return cut
+}
+
+// jsonLen is the length of v's JSON encoding. Everything in a summary can
+// be encoded; if that ever fails, ConfigSummaryHash reports it.
+func jsonLen(v any) int {
+	b, _ := json.Marshal(v)
+	return len(b)
 }
 
 // pluginNames returns the declared plugins and the built-in ones the

@@ -245,6 +245,9 @@ const (
 	MaxConfigVersion       = 64
 	MaxConfigKeyType       = 32
 	MaxConfigCheckInterval = 7 * 24 * 60 * 60 // seconds
+	// MaxConfigSummaryBytes bounds the summary's JSON encoding. The API
+	// reads at most 2 MiB; the margin covers the hash next to it.
+	MaxConfigSummaryBytes = 1_900_000
 )
 
 // Plugin sources in a config summary.
@@ -342,6 +345,13 @@ func (c *Client) PutConfigSummary(ctx context.Context, hash string, s ConfigSumm
 // connector, if any.
 func (c *Client) DeleteConfigSummary(ctx context.Context) error {
 	return c.do(ctx, http.MethodDelete, "/connectors/config", nil, nil)
+}
+
+// IsTooLarge reports whether err is a 413: the request body is over the
+// limit of KrakenKey or of a proxy in front of it.
+func IsTooLarge(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusRequestEntityTooLarge
 }
 
 // IsMissingRoute reports whether err is a 404 or 405: the KrakenKey

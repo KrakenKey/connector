@@ -8,6 +8,15 @@ protocol and the KrakenKey API the connector uses.
 
 ## [Unreleased]
 
+### Fixed
+
+- The config summary stays under KrakenKey's 2 MB request limit. A config with
+  thousands of targets got `413 Payload Too Large` on every pass, and the
+  dashboard kept showing an old summary or none. Target settings are now left
+  out first, then whole certificates, and the summary is marked as truncated.
+  If KrakenKey still answers 413, the connector stops sending the summary until
+  it restarts (#29).
+
 ## [v0.4.0] - 2026-12-11
 
 ### Security

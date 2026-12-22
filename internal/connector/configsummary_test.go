@@ -292,6 +292,76 @@ func TestConfigSummaryLimits(t *testing.T) {
 	}
 }
 
+// largeConfig has the given number of certificates, each with the most
+// targets, names and settings a summary can carry per target.
+func largeConfig(certs, targets, names int) *config.Config {
+	cfg := &config.Config{}
+	long := strings.Repeat("x", api.MaxConfigSettingValue)
+	for i := range certs {
+		c := config.Certificate{ID: i + 1, KeyStore: config.KeyStore{Plugin: "local"}}
+		for n := range names {
+			c.Names = append(c.Names, fmt.Sprintf("n%d.%s.example.com", n, strings.Repeat("y", 60)))
+		}
+		for j := range targets {
+			c.Targets = append(c.Targets, config.Target{Label: fmt.Sprintf("t%d", j), Plugin: "file",
+				Settings: map[string]any{"dir": long, "files": map[string]any{"cert": long, "chain": long, "fullchain": long, "key": long}}})
+		}
+		cfg.Certificates = append(cfg.Certificates, c)
+	}
+	return cfg
+}
+
+func TestConfigSummarySize(t *testing.T) {
+	for name, c := range map[string]struct {
+		certs, targets, names int
+		wantCerts             bool // every certificate is kept
+		wantFirst             bool // the first certificate keeps its settings
+	}{
+		"settings of some certificates":     {100, 20, 1, true, true},
+		"settings of all, and certificates": {300, 5, api.MaxConfigNames, false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sent := &sentConfigs{}
+			s := &ConfigSharer{API: sent, Config: largeConfig(c.certs, c.targets, c.names), Plugins: locations{}, Log: slog.New(slog.DiscardHandler)}
+			s.Share(context.Background())
+			s.Share(context.Background())
+			if len(sent.puts) != 1 {
+				t.Fatalf("%d summaries sent, want the cut one once", len(sent.puts))
+			}
+			sum := sent.puts[0]
+			size := jsonLen(sum)
+			// Close to the limit too: no more is cut than needed.
+			if size > api.MaxConfigSummaryBytes || size < api.MaxConfigSummaryBytes*9/10 {
+				t.Errorf("summary is %d bytes, limit %d", size, api.MaxConfigSummaryBytes)
+			}
+			if !sum.Truncated {
+				t.Error("not marked truncated")
+			}
+			if got := len(sum.Certificates) == c.certs; got != c.wantCerts || len(sum.Certificates) == 0 {
+				t.Errorf("%d of %d certificates kept", len(sum.Certificates), c.certs)
+			}
+			first, last := sum.Certificates[0], sum.Certificates[len(sum.Certificates)-1]
+			if got := len(first.Targets[0].Settings) > 0; got != c.wantFirst {
+				t.Errorf("first certificate's settings kept: %v", got)
+			}
+			if len(last.Targets) != c.targets || last.Targets[0].Settings == nil || len(last.Targets[0].Settings) != 0 {
+				t.Errorf("last certificate's targets: %d, settings %v", len(last.Targets), last.Targets[0].Settings)
+			}
+		})
+	}
+}
+
+func TestConfigSummaryStopsWhenTooLarge(t *testing.T) {
+	sent := &sentConfigs{err: &api.APIError{StatusCode: http.StatusRequestEntityTooLarge}}
+	s := &ConfigSharer{API: sent, Config: secretConfig(t), Plugins: secretLocations(), Log: slog.New(slog.DiscardHandler)}
+	for range 3 {
+		s.Share(context.Background())
+	}
+	if len(sent.puts) != 1 {
+		t.Errorf("%d summaries sent after a 413", len(sent.puts))
+	}
+}
+
 func TestConfigSummaryValues(t *testing.T) {
 	out := allowedSettings("azure-keyvault", map[string]any{
 		"vault": "kv", "exportable": false, "reuse_key": json.Number("1"), "adopt": map[string]any{"x": 1},
