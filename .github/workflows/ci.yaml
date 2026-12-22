@@ -151,7 +151,7 @@ jobs:
       # The release workflow signs with cosign; installing it here makes a
       # bad action reference fail on pull requests instead of at release time.
       - name: Install cosign
-        uses: sigstore/cosign-installer@v4.1.2
+        uses: sigstore/cosign-installer@v4.1.4
 
       - name: Check cosign
         run: cosign version
