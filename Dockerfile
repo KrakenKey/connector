@@ -31,7 +31,7 @@ RUN set -eu; \
 
 # Alpine rather than distroless so exec targets and then.exec hooks have a
 # shell available.
-FROM alpine:3.24
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates \
     && adduser -D -H -u 10001 connector \
     && mkdir -p /var/lib/krakenkey-connector /etc/krakenkey-connector \
