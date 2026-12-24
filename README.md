@@ -527,12 +527,14 @@ Exit codes, so cron and systemd can alert:
 | `2` | Usage or config error, including missing credentials, or `enroll` on an enrolled connector without `--force`. |
 | `3` | The API rejected the API key, or `enroll` was given a token KrakenKey refused. The pass stopped. |
 | `4` | KrakenKey asked the connector to back off (`429`) for longer than it waits. The pass stopped. |
-| `5` | KrakenKey refused the connector's identity: the connector was revoked, its identity key is not the one KrakenKey has, or the clock is more than five minutes off. The pass stopped. |
+| `5` | KrakenKey refused the connector's identity: the connector was revoked, its identity key is not the one KrakenKey has, or this machine's clock is more than five minutes off (the log says which way and by how much). The pass stopped. |
 
 After a `401` the connector stops calling the API; a bad key would otherwise
 get locked out. On a `429` it waits for `Retry-After` (up to 5 minutes) before
 trying again, and otherwise stops the pass. `run` mode keeps running after
-`1` and `4` and tries again at the next interval; it exits on `3` and `5`.
+`1` and `4` and tries again at the next interval; it exits on `3` and `5`. If
+the clock is the reason, `run` mode does not exit: it tries again every minute
+until the clock is right.
 
 The API key is read from the file named by `KK_API_KEY_FILE`, then from the
 systemd credential `kk_api_key` (`$CREDENTIALS_DIRECTORY/kk_api_key`), then
@@ -565,7 +567,10 @@ On each pass, the connector signs a request with its identity key and gets
 an API key that is valid for an hour. It keeps that key in memory, never on
 disk, and gets a new one five minutes before it expires. The signed request
 carries the current time, so the machine's clock must be within five
-minutes of KrakenKey's.
+minutes of KrakenKey's. The packaged systemd service starts after
+`time-sync.target`; to make it wait for the first time synchronization, enable
+`systemd-time-wait-sync.service` (for systemd-timesyncd) or `chrony-wait.service`
+(for chrony).
 
 If KrakenKey refuses the identity (the connector was revoked in the
 dashboard, for example), the pass stops at once with exit code `5`, and the
@@ -621,7 +626,9 @@ them, or the one given with `--cert`). For each of their targets it sends:
   `rolled_back`. A target that picks up changes on its own schedule and
   fails its check is reported as `failed`, with an error that says it was
   not rolled back; later passes check it again until it passes or a newer
-  certificate replaces it;
+  certificate replaces it. The same goes for a target that keeps the new certificate
+  because the previous one expires within a day: later passes run its `then`
+  command and the check again;
 - the serial number of the certificate the target has;
 - for failures, a short error message: private keys, API keys and
   enrollment tokens removed, paths under the data directory shortened, at

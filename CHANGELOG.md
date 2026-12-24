@@ -8,6 +8,26 @@ protocol and the KrakenKey API the connector uses.
 
 ## [Unreleased]
 
+### Fixed
+
+- A failed `then` command or check is tried again when the target keeps the new
+  certificate, for example because the previous one expires within a day. The
+  connector recorded the certificate as deployed and never ran the command
+  again, so a server could keep serving the old certificate until someone
+  reloaded it. It now runs the command and the check again on later passes,
+  with the same growing delay as other failed deployments. A target left in
+  this state by an earlier version is tried again on the first pass after the
+  update.
+- A wrong clock no longer stops the connector for good. KrakenKey refuses a
+  signed request when the clocks differ by more than five minutes, with the
+  same answer as for a revoked connector. The connector now compares its clock
+  with the time in the answer; if the clock is off, `run` mode tries again
+  every minute, and the error says by how much. The packaged service also
+  starts after `time-sync.target`.
+- azure-keyvault: at most 13 `tags` on a target, as the plugin's README says.
+  14 were accepted, and the first renewal then went over Key Vault's limit of
+  15 tags per certificate version. `validate` now reports a config with 14.
+
 ## [v0.4.1] - 2026-12-22
 
 ### Changed

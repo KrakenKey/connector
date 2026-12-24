@@ -133,13 +133,20 @@ func TestParseTargetConfig(t *testing.T) {
 			t.Errorf("%s: problems %q, want %q", raw, p, want)
 		}
 	}
+	// A renewal sets two tags of the connector's own, and Key Vault allows
+	// 15 in all.
 	many := map[string]string{}
-	for i := range 15 {
+	for i := range 13 {
 		many[fmt.Sprintf("t%d", i)] = "x"
 	}
 	b, _ := json.Marshal(TargetConfig{Vault: "kv-prod", CertificateName: "a", Tags: many})
-	if _, p := parseTargetConfig(b); !strings.Contains(strings.Join(p, "; "), "at most 14 tags") {
-		t.Errorf("15 tags: %q", p)
+	if _, p := parseTargetConfig(b); len(p) != 0 {
+		t.Errorf("13 tags: %q", p)
+	}
+	many["t13"] = "x"
+	b, _ = json.Marshal(TargetConfig{Vault: "kv-prod", CertificateName: "a", Tags: many})
+	if _, p := parseTargetConfig(b); !strings.Contains(strings.Join(p, "; "), "at most 13 tags") {
+		t.Errorf("14 tags: %q", p)
 	}
 }
 

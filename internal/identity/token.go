@@ -24,13 +24,20 @@ const RefreshBefore = 5 * time.Minute
 // within RefreshBefore (a clock far off from KrakenKey's).
 const minCache = time.Minute
 
+// maxClockOffset is how far this machine's clock may be from KrakenKey's
+// before a refused request is put down to the clock. KrakenKey accepts five
+// minutes; the margin covers the time a request takes.
+const maxClockOffset = 4*time.Minute + 30*time.Second
+
 // TokenSource is an api.KeySource that gets short-lived API keys by
 // signing a request with the identity key. A key is kept in memory until
 // RefreshBefore its expiry and never written to disk.
 //
-// A 401 from KrakenKey (revoked connector, unknown key, clock too far off)
-// is remembered: every later call returns the same *api.ConnectorAuthError
-// without contacting KrakenKey again.
+// A 401 from KrakenKey (revoked connector, unknown key) is remembered:
+// every later call returns the same *api.ConnectorAuthError without
+// contacting KrakenKey again. A 401 while this machine's clock is too far
+// off is an *api.ClockError and is not remembered, since it says nothing
+// about the identity: the next call asks again.
 //
 // If an earlier rotation did not finish, the first exchange works out
 // which key KrakenKey has: the current key is tried first, then the
@@ -122,6 +129,9 @@ func (s *TokenSource) APIKey(ctx context.Context) (string, error) {
 		tok, err = s.upgrade(ctx, target, tok, err)
 	}
 
+	if errors.As(err, new(*api.ClockError)) {
+		return "", err
+	}
 	var authErr *api.ConnectorAuthError
 	if errors.As(err, &authErr) {
 		s.failed = authErr
@@ -219,7 +229,12 @@ func (s *TokenSource) exchange(ctx context.Context, key crypto.Signer) (*api.Con
 		Signature:   sig,
 	})
 	var apiErr *api.APIError
+	var authErr *api.ConnectorAuthError
 	switch {
+	case errors.As(err, &authErr) && !authErr.ServerTime.IsZero():
+		if offset := s.now().Sub(authErr.ServerTime); offset.Abs() > maxClockOffset {
+			return nil, &api.ClockError{Offset: offset, Err: authErr}
+		}
 	case err == nil:
 		s.accepted, s.acceptedKnown = tok.KeyAlgorithms, tok.KeyAlgorithms != nil
 	case api.IsKeyAlgorithmNotAllowed(err) && errors.As(err, &apiErr):

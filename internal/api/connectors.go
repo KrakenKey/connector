@@ -110,12 +110,36 @@ func (e *EnrollmentTokenError) Error() string {
 // ConnectorAuthError means KrakenKey refused the connector's signed
 // request: the connector was revoked, its identity is not the one
 // KrakenKey knows, or the clocks differ by more than five minutes.
-type ConnectorAuthError struct{ Message string }
+type ConnectorAuthError struct {
+	Message string
+	// ServerTime is the response's Date header, zero when it had none.
+	ServerTime time.Time
+}
 
 func (e *ConnectorAuthError) Error() string {
 	return "KrakenKey refused the connector's identity (401): " + e.Message +
 		"; the connector may have been revoked (enroll it again with a new token), or this machine's clock is off"
 }
+
+// ClockError is a refusal of the connector's identity while this machine's
+// clock is too far from KrakenKey's for a signed request to be accepted.
+// KrakenKey gives the same answer for a revoked connector, so only a
+// request signed with the right time shows whether the identity is fine.
+type ClockError struct {
+	// Offset is how far this machine's clock is ahead of KrakenKey's.
+	Offset time.Duration
+	Err    *ConnectorAuthError
+}
+
+func (e *ClockError) Error() string {
+	d, dir := e.Offset.Round(time.Second), "ahead of"
+	if d < 0 {
+		d, dir = -d, "behind"
+	}
+	return fmt.Sprintf("KrakenKey refused the connector's signed request (401): this machine's clock is %s %s KrakenKey's, and it must be within five minutes; set the clock, for example with NTP", d, dir)
+}
+
+func (e *ClockError) Unwrap() error { return e.Err }
 
 // Enroll registers the connector's public key with a one-time enrollment
 // token. It sends no API key.
@@ -138,9 +162,9 @@ func (c *Client) Enroll(ctx context.Context, req EnrollRequest) (*EnrollResponse
 // sends no API key.
 func (c *Client) ConnectorToken(ctx context.Context, req ConnectorTokenRequest) (*ConnectorToken, error) {
 	var r ConnectorToken
-	err := c.send(ctx, http.MethodPost, "/connectors/token", req, &r, false)
+	date, err := c.sendDated(ctx, http.MethodPost, "/connectors/token", req, &r, false)
 	if e, ok := unauthorized(err); ok {
-		return nil, &ConnectorAuthError{Message: e.Message()}
+		return nil, &ConnectorAuthError{Message: e.Message(), ServerTime: date}
 	}
 	if err != nil {
 		return nil, err

@@ -331,10 +331,14 @@ func cmdRun(args []string, stderr io.Writer) int {
 func exitCode(log *slog.Logger, err error) int {
 	var authErr *api.AuthError
 	var connAuthErr *api.ConnectorAuthError
+	var clockErr *api.ClockError
 	var rl *api.RateLimitError
 	switch {
 	case err == nil:
 		return exitOK
+	case errors.As(err, &clockErr):
+		log.Error("stopping: this machine's clock is wrong", "error", clockErr)
+		return exitIdentity
 	case errors.As(err, &connAuthErr):
 		log.Error("stopping: KrakenKey refused the connector's identity", "error", connAuthErr)
 		return exitIdentity

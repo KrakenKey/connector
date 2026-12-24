@@ -46,7 +46,7 @@ const (
 	maxTags     = 15
 	maxTagName  = 512
 	maxTagValue = 256
-	maxUserTags = maxTags - 1
+	maxUserTags = maxTags - 2
 )
 
 func parseTargetConfig(raw json.RawMessage) (targetSettings, []string) {

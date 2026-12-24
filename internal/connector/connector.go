@@ -408,6 +408,9 @@ type Connector struct {
 	// ConfigSharer sends a summary of the config after each pass. Like
 	// Reporter, it is set only for an enrolled connector.
 	ConfigSharer *ConfigSharer
+
+	// clockRetry replaces the constant in tests.
+	clockRetry time.Duration
 }
 
 // RunOptions change one pass.
@@ -496,22 +499,36 @@ func (c *Connector) shareConfig(ctx context.Context, certs map[int]config.Certif
 	}
 }
 
+// clockRetry is how soon a pass that stopped because of this machine's clock
+// is tried again: a machine that has just started usually sets its clock
+// within a minute or so.
+const clockRetry = time.Minute
+
 // Run runs a pass now and then every check_interval until ctx is done or
-// the API rejects the key or the connector's identity.
+// the API rejects the key or the connector's identity. A rejection while
+// this machine's clock is wrong does not count; the pass is tried again
+// after clockRetry.
 func (c *Connector) Run(ctx context.Context) error {
 	for {
 		err := c.RunOnce(ctx, RunOptions{})
 		var authErr *api.AuthError
 		var connAuthErr *api.ConnectorAuthError
-		if errors.As(err, &connAuthErr) {
+		var clockErr *api.ClockError
+		wait := c.Config.CheckInterval
+		switch {
+		case errors.As(err, &clockErr):
+			wait = min(wait, clockRetry)
+			if c.clockRetry > 0 {
+				wait = c.clockRetry
+			}
+			c.Log.Error("the pass stopped because this machine's clock is wrong; trying again soon", "error", clockErr)
+		case errors.As(err, &connAuthErr):
 			return connAuthErr
-		}
-		if errors.As(err, &authErr) {
+		case errors.As(err, &authErr):
 			return authErr
 		}
-		next := time.Now().Add(c.Config.CheckInterval)
-		c.Log.Info("next pass scheduled", "at", next.Format(time.RFC3339))
-		t := time.NewTimer(c.Config.CheckInterval)
+		c.Log.Info("next pass scheduled", "at", time.Now().Add(wait).Format(time.RFC3339))
+		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			t.Stop()

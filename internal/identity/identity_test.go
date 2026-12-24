@@ -345,8 +345,42 @@ func TestTokenSourceRejectedClock(t *testing.T) {
 	ts := NewTokenSource(newClient(srv), store, id, quietLog())
 	ts.Now = func() time.Time { return time.Now().Add(10 * time.Minute) }
 	_, err := ts.APIKey(context.Background())
-	if !errors.As(err, new(*api.ConnectorAuthError)) || !strings.Contains(err.Error(), "clock") {
+	var clockErr *api.ClockError
+	if !errors.As(err, &clockErr) || !strings.Contains(err.Error(), "ahead of") || (clockErr.Offset-10*time.Minute).Abs() > time.Minute {
 		t.Errorf("skewed clock: %v", err)
+	}
+	if !errors.As(err, new(*api.ConnectorAuthError)) {
+		t.Errorf("%T should also be a refusal of the identity", err)
+	}
+
+	// It says nothing about the identity: once the clock is right, the same
+	// token source gets a key.
+	ts.Now = time.Now
+	if _, err := ts.APIKey(context.Background()); err != nil {
+		t.Errorf("after the clock was set: %v", err)
+	}
+}
+
+// With the right time, a refusal is about the identity, whatever the clock
+// said before.
+func TestTokenSourceRevokedAfterWrongClock(t *testing.T) {
+	srv := fakekk.New(t)
+	store, id := enroll(t, srv, t.TempDir())
+	srv.Revoke(id.ConnectorID)
+	ts := NewTokenSource(newClient(srv), store, id, quietLog())
+	ts.Now = func() time.Time { return time.Now().Add(-time.Hour) }
+	_, err := ts.APIKey(context.Background())
+	if !errors.As(err, new(*api.ClockError)) || !strings.Contains(err.Error(), "behind") {
+		t.Errorf("wrong clock: %v", err)
+	}
+	ts.Now = time.Now
+	for range 2 {
+		if _, err := ts.APIKey(context.Background()); !errors.As(err, new(*api.ConnectorAuthError)) || errors.As(err, new(*api.ClockError)) {
+			t.Errorf("revoked: %v", err)
+		}
+	}
+	if n := srv.TokenCalls(); n != 2 {
+		t.Errorf("%d token requests, want 2", n)
 	}
 }
 

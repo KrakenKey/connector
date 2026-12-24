@@ -98,8 +98,9 @@ func (c *Client) send(ctx context.Context, method, path string, body, out any, a
 	return err
 }
 
-// sendDated is send that also returns the Date header of a 2xx response:
-// the API's clock when it answered (zero when absent or unreadable).
+// sendDated is send that also returns the Date header of a 2xx response,
+// and of a 401 on an unauthenticated request: the API's clock when it
+// answered (zero when absent or unreadable).
 func (c *Client) sendDated(ctx context.Context, method, path string, body, out any, auth bool) (time.Time, error) {
 	if prev := c.authFailed.Load(); prev != nil && auth {
 		return time.Time{}, prev
@@ -169,7 +170,8 @@ func (c *Client) sendDated(ctx context.Context, method, path string, body, out a
 
 		switch {
 		case resp.StatusCode == http.StatusUnauthorized && !auth:
-			return time.Time{}, apiErr
+			date, _ := http.ParseTime(resp.Header.Get("Date"))
+			return date, apiErr
 		case resp.StatusCode == http.StatusUnauthorized:
 			authErr := &AuthError{Message: apiErr.Message()}
 			c.authFailed.Store(authErr)

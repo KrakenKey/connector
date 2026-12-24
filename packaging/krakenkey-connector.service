@@ -2,7 +2,8 @@
 Description=KrakenKey Connector: renews KrakenKey certificates and deploys them
 Documentation=https://github.com/KrakenKey/connector#readme
 Wants=network-online.target
-After=network-online.target
+# Requests to KrakenKey are signed with the current time.
+After=network-online.target time-sync.target
 
 [Service]
 Type=simple
