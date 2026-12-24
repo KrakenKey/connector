@@ -8,6 +8,8 @@ protocol and the KrakenKey API the connector uses.
 
 ## [Unreleased]
 
+## [v0.4.2] - 2026-12-24
+
 ### Fixed
 
 - A failed `then` command or check is tried again when the target keeps the new
@@ -407,7 +409,8 @@ together under one version.
   The README lists the cloud SDK variables that decide where plugins send
   keys and tokens.
 
-[Unreleased]: https://github.com/KrakenKey/connector/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/KrakenKey/connector/compare/v0.4.2...HEAD
+[v0.4.2]: https://github.com/KrakenKey/connector/compare/v0.4.1...v0.4.2
 [v0.4.1]: https://github.com/KrakenKey/connector/compare/v0.4.0...v0.4.1
 [v0.4.0]: https://github.com/KrakenKey/connector/compare/v0.3.1...v0.4.0
 [v0.3.1]: https://github.com/KrakenKey/connector/compare/v0.3.0...v0.3.1
