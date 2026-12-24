@@ -1211,3 +1211,68 @@ func TestBlockedFailures(t *testing.T) {
 		t.Error("IsBlocked on plain errors")
 	}
 }
+
+// A target that keeps the new certificate although the then command or the
+// check failed is finished on a later pass: the files are in place, but the
+// service may not have loaded them.
+func TestKeptCertificateIsTriedAgain(t *testing.T) {
+	for _, step := range []string{"then", "verify"} {
+		t.Run(step, func(t *testing.T) {
+			e := setup(t, "a")
+			if err := e.process(t, false); err != nil {
+				t.Fatal(err)
+			}
+			st := e.state(t)
+			ts := st.Targets["a"]
+			ts.NotAfter = e.now.Add(20 * time.Hour) // too close to roll back to
+			st.Targets["a"] = ts
+			if err := e.engine.State.Save(st); err != nil {
+				t.Fatal(err)
+			}
+			tg := e.targets["a"]
+			then := &config.Then{Exec: []string{"ok"}}
+			e.job.Targets[0].Config.Then = then
+			fix := func() { then.Exec = []string{"ok"} }
+			if step == "then" {
+				then.Exec = []string{"fail-deploy"}
+			} else {
+				tg.broken = true
+				fix = func() { tg.live = tg.installed }
+			}
+
+			if err := e.process(t, true); err == nil || !strings.Contains(err.Error(), "not rolled back") {
+				t.Fatalf("err = %v", err)
+			}
+			stages, runs := tg.stages, len(e.then)
+
+			// Not before the delay is over, and then again and again.
+			if err := e.process(t, false); err != nil || len(e.then) != runs {
+				t.Errorf("tried again at once: %v, %d runs", err, len(e.then)-runs)
+			}
+			e.now = e.now.Add(DefaultRetryBase + time.Minute)
+			if err := e.process(t, false); err == nil || len(e.then) != runs+1 {
+				t.Errorf("second attempt: err = %v, %d runs", err, len(e.then)-runs)
+			}
+			if ts := e.state(t).Targets["a"]; ts.Failures != 2 || ts.Outcome != OutcomeFailed || ts.LastError == "" {
+				t.Errorf("after the second failure: %+v", ts)
+			}
+
+			fix()
+			e.now = e.now.Add(2*DefaultRetryBase + time.Minute)
+			if err := e.process(t, false); err != nil {
+				t.Fatalf("after the cause is gone: %v", err)
+			}
+			if ts := e.state(t).Targets["a"]; ts.Outcome != OutcomeVerified || ts.LastError != "" || ts.Failures != 0 {
+				t.Errorf("after the third attempt: %+v", ts)
+			}
+			if e.then[len(e.then)-1] != "ok deploy" || tg.stages != stages {
+				t.Errorf("then = %v, %d new stages", e.then, tg.stages-stages)
+			}
+			runs = len(e.then)
+			e.now = e.now.Add(48 * time.Hour)
+			if err := e.process(t, false); err != nil || len(e.then) != runs {
+				t.Errorf("after success: %v, %d more runs", err, len(e.then)-runs)
+			}
+		})
+	}
+}

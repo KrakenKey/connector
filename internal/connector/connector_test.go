@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -396,5 +397,45 @@ certificates:
 	hook, _ := os.ReadFile(hookLog)
 	if strings.TrimSpace(string(hook)) != "deploy "+certutil.SerialHex(leaf.SerialNumber) {
 		t.Errorf("hook ran %q", hook)
+	}
+}
+
+// A machine that starts with a wrong clock gets the answer a revoked
+// connector gets. Run mode goes on until the clock is right.
+func TestRunContinuesWhenTheClockIsWrong(t *testing.T) {
+	ca := testca.New(t)
+	kk, apiSrv := newFakeKrakenKey(t, ca, 1)
+	cfg := writeConfig(t, fmt.Sprintf(`
+krakenkey: { api_url: %q }
+data_dir: %s
+certificates:
+  - { id: 1, names: [api.example.com], targets: [{ label: a, plugin: exec, command: [/bin/true] }] }
+`, apiSrv.URL, filepath.Join(t.TempDir(), "data")))
+	state, _ := deploy.OpenStateStore(cfg.DataDir)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	host := pluginhost.New(cfg, log)
+	defer host.Close()
+
+	calls := 0
+	keys := api.KeySourceFunc(func(context.Context) (string, error) {
+		calls++
+		refused := &api.ConnectorAuthError{Message: "Invalid connector credentials"}
+		if calls < 3 {
+			return "", &api.ClockError{Offset: -time.Hour, Err: refused}
+		}
+		return "", refused
+	})
+	c := &Connector{Config: cfg, Resolver: host, Log: log, clockRetry: time.Millisecond, Engine: &deploy.Engine{
+		API: api.NewClientWithKeys(cfg.KrakenKey.APIURL, keys, "test"), Verifier: verify.New(),
+		Audit: &discardAudit{}, State: state, Log: log,
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	err := c.Run(ctx)
+	if !errors.As(err, new(*api.ConnectorAuthError)) || errors.As(err, new(*api.ClockError)) || calls != 3 {
+		t.Errorf("Run = %v after %d attempts, want the refusal with the right clock after 3", err, calls)
+	}
+	if len(kk.requests) != 0 {
+		t.Errorf("requests without a key: %v", kk.requests)
 	}
 }

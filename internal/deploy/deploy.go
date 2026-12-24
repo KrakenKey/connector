@@ -820,13 +820,54 @@ func (t *targetRun) deploy(ctx context.Context) error {
 		if ts.Outcome == OutcomeVerifyFailed {
 			return t.reverify(ctx)
 		}
-		return nil
+		if ts.Outcome != OutcomeFailed || t.waiting(ts) {
+			return nil
+		}
+		return t.retryKept(ctx)
 	}
-	if !t.opts.Force && t.e.now().Before(ts.NextAttempt) {
-		t.log.Info("waiting before trying this target again", "next_attempt", ts.NextAttempt, "last_error", ts.LastError)
+	if t.waiting(ts) {
 		return nil
 	}
 	return t.deployCurrent(ctx)
+}
+
+// waiting reports whether a target's next attempt is not due yet, and logs
+// it.
+func (t *targetRun) waiting(ts TargetState) bool {
+	if !t.opts.Force && t.e.now().Before(ts.NextAttempt) {
+		t.log.Info("waiting before trying this target again", "next_attempt", ts.NextAttempt, "last_error", ts.LastError)
+		return true
+	}
+	return false
+}
+
+// retryKept runs the then command and the check again for a target that
+// kept the current certificate although one of them failed (see rollback).
+// The files are in place, but the service may not have loaded them.
+func (t *targetRun) retryKept(ctx context.Context) error {
+	t.log.Info("the target has the current certificate, but its then command or check failed; trying again")
+	if t.tj.Config.Then != nil {
+		if err := t.runThen(ctx, t.st.Serial, "deploy"); err != nil {
+			t.failStep(audit.StepThen, err)
+			return t.recordFailure(err, OutcomeFailed)
+		}
+		a := t.entry(audit.StepThen, audit.ResultOK)
+		a.Detail = "run again after a failure on an earlier pass"
+		_ = t.e.audit(a)
+	}
+	if t.tj.Config.Verify == nil {
+		t.recordSuccess(t.st.Serial, t.st.NotAfter, OutcomeUnverifiable)
+		return nil
+	}
+	if err := t.verify(ctx); err != nil {
+		if t.tj.Caps.PropagatesAsync {
+			return t.recordAsyncVerifyFailure(err)
+		}
+		t.failStep(audit.StepVerify, err)
+		return t.recordFailure(err, OutcomeFailed)
+	}
+	t.recordReverified()
+	return nil
 }
 
 // recover finishes or undoes a deployment an earlier run left half done.
@@ -1149,12 +1190,16 @@ func (t *targetRun) reverify(ctx context.Context) error {
 	if err := t.verify(ctx); err != nil {
 		return t.recordAsyncVerifyFailure(err)
 	}
+	t.recordReverified()
+	return nil
+}
+
+func (t *targetRun) recordReverified() {
 	a := t.entry(audit.StepVerify, audit.ResultOK)
-	a.Detail = "checked again after a failed check on an earlier pass"
+	a.Detail = "checked again after a failure on an earlier pass"
 	_ = t.e.audit(a)
 	t.log.Info("verified on a later pass", "serial", t.st.Serial)
 	t.recordSuccess(t.st.Serial, t.st.NotAfter, OutcomeVerified)
-	return nil
 }
 
 // rollback undoes an activation and returns cause joined with any rollback
@@ -1182,13 +1227,19 @@ func (t *targetRun) rollback(ctx context.Context, prevRef string, cause error, c
 		_ = t.e.audit(a)
 		t.log.Error("not rolling back; the target keeps the new certificate, which failed its checks", "reason", why, "error", cause)
 		// The target holds the new certificate now; record that so it is
-		// not activated again on top of itself.
+		// not activated again on top of itself. Later passes run the then
+		// command and the check again (see retryKept).
 		ts.Serial, ts.NotAfter = ts.DeployingSerial, t.notAfter(ts.DeployingSerial)
-		ts.endDeployment()
-		ts.LastError = cause.Error()
-		ts.Outcome = OutcomeFailed
-		t.setTS(ts)
-		_ = t.save()
+		if countFailure {
+			t.setTS(ts)
+			_ = t.recordFailure(cause, OutcomeFailed)
+		} else {
+			ts.endDeployment()
+			ts.LastError = cause.Error()
+			ts.Outcome = OutcomeFailed
+			t.setTS(ts)
+			_ = t.save()
+		}
 		return fmt.Errorf("%w (not rolled back: %s)", cause, why)
 	}
 
